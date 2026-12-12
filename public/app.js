@@ -190,6 +190,108 @@ function holdings() {
   return { wallets, cashTotal, bankTotal, cash: cashTotal + bankTotal, savings, gold: g, usd: u, goldValue, usdValue, total, interest, p };
 }
 
+/* ---- sổ tiết kiệm ---- */
+const TERMS = [0, 1, 2, 3, 6, 9, 12, 13, 18, 24, 36];
+const termLabel = (m) => (m ? m + ' tháng' : 'Không kỳ hạn');
+const DAY = 86400e3;
+function addMonths(iso, m) {
+  const d = new Date(iso), day = d.getDate();
+  d.setDate(1); d.setMonth(d.getMonth() + m);
+  d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+  return d.toISOString();
+}
+/** lãi = gốc × lãi suất/năm × số ngày / 365 (cách tính phổ biến của ngân hàng VN) */
+const calcInterest = (principal, rate, from, to) => Math.max(0, Math.round(principal * (rate / 100) * ((new Date(to) - new Date(from)) / DAY) / 365));
+const toDateInput = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+
+function books() {
+  const closes = new Map(S.data.txs.filter((t) => t.type === 'withdraw' && t.bookId).map((t) => [t.bookId, t]));
+  const now = Date.now();
+  return S.data.txs.filter((t) => t.type === 'save').map((t) => {
+    const close = closes.get(t.id) || null;
+    const mat = t.maturity ? new Date(t.maturity).getTime() : null;
+    const start = new Date(t.time).getTime();
+    const expected = t.expectedInterest || (t.rate && t.maturity ? calcInterest(t.amount, t.rate, t.time, t.maturity) : 0);
+    const accrued = t.rate ? calcInterest(t.amount, t.rate, t.time, new Date(Math.min(now, mat || now)).toISOString()) : 0;
+    return {
+      id: t.id, tx: t, name: t.bookName || t.bank || 'Sổ tiết kiệm', bank: t.bank || '', member: t.member, principal: t.amount,
+      start: t.time, termMonths: t.termMonths || 0, rate: t.rate || 0, maturity: t.maturity, expected, accrued, close,
+      daysLeft: mat ? Math.ceil((mat - now) / DAY) : null,
+      progress: mat ? Math.min(1, Math.max(0, (now - start) / (mat - start || 1))) : null,
+    };
+  }).sort((a, b) => (a.close ? 1 : 0) - (b.close ? 1 : 0) || (a.maturity || '9').localeCompare(b.maturity || '9'));
+}
+
+function bookCardHTML(b) {
+  const due = b.daysLeft != null && b.daysLeft <= 0, soon = b.daysLeft != null && b.daysLeft > 0 && b.daysLeft <= 7;
+  return `<div class="book ${b.close ? 'closed' : ''}" data-book="${esc(b.id)}">
+    <div class="row"><b>🏦 ${esc(b.name)}</b><b class="num">${fmtShort(b.principal)}</b></div>
+    <div class="small muted">${esc(b.member || '')} · ${termLabel(b.termMonths)}${b.rate ? ' · ' + fmtN(b.rate, 2) + '%/năm' : ''}</div>
+    ${b.close ? `<div class="small">✅ Đã tất toán ${fmtDate(b.close.time)} · nhận ${fmtShort(b.close.amount)}${b.close.amount > b.principal ? ` (lãi <span class="pos">${fmtShort(b.close.amount - b.principal)}</span>)` : ''}</div>`
+    : b.maturity ? `<div class="progress" style="margin-top:8px"><span style="width:${(b.progress * 100).toFixed(1)}%"></span></div>
+      <div class="row small" style="margin-top:6px"><span>${fmtDate(b.start)} → <b>${fmtDate(b.maturity)}</b></span>
+        <span class="${due ? 'neg' : soon ? 'warn' : 'muted'}">${due ? '⏰ Đã đến hạn' : soon ? `⏳ còn ${b.daysLeft} ngày` : `còn ${b.daysLeft} ngày`}</span></div>
+      <div class="row small"><span class="muted">Lãi dự kiến</span><b class="pos num">+${fmt(b.expected)}</b></div>
+      <div class="row small"><span class="muted">Nhận khi đáo hạn</span><b class="num">${fmt(b.principal + b.expected)}</b></div>`
+    : `<div class="small muted">Gửi từ ${fmtDate(b.start)}${b.accrued ? ` · lãi tạm tính ${fmtShort(b.accrued)}` : ''}</div>`}
+  </div>`;
+}
+
+function openBookSheet(b) {
+  openSheet(`<h3>${esc(b.name)}<button data-close>✕</button></h3>
+    <div class="kv"><span>Người đứng tên</span><b>${esc(b.member || '')}</b></div>
+    ${b.bank && b.bank !== b.name ? `<div class="kv"><span>Ngân hàng</span><b>${esc(b.bank)}</b></div>` : ''}
+    <div class="kv"><span>Tiền gốc</span><b class="num">${fmt(b.principal)}</b></div>
+    <div class="kv"><span>Ngày gửi</span><b>${fmtDate(b.start)}</b></div>
+    <div class="kv"><span>Kỳ hạn</span><b>${termLabel(b.termMonths)}</b></div>
+    <div class="kv"><span>Lãi suất</span><b>${b.rate ? fmtN(b.rate, 2) + '%/năm' : '—'}</b></div>
+    ${b.maturity ? `<div class="kv"><span>Ngày đáo hạn</span><b>${fmtDate(b.maturity)}${!b.close && b.daysLeft > 0 ? ` (còn ${b.daysLeft} ngày)` : ''}</b></div>` : ''}
+    <div class="kv"><span>Lãi dự kiến</span><b class="num pos">+${fmt(b.expected)}</b></div>
+    ${!b.close ? `<div class="kv"><span>Lãi tạm tính đến hôm nay</span><b class="num">${fmt(b.accrued)}</b></div>` : ''}
+    ${b.close ? `<div class="kv"><span>Đã tất toán</span><b>${fmtDate(b.close.time)} · ${fmt(b.close.amount)}</b></div>` : ''}
+    <div style="height:14px"></div>
+    ${b.close ? '' : `<button class="btn" id="bk-close">💰 Tất toán (rút về)</button>
+      ${b.maturity ? '<button class="btn ghost" id="bk-renew">🔁 Tái tục sang kỳ mới</button>' : ''}`}
+    <button class="btn ghost" id="bk-edit">✏️ Sửa thông tin sổ</button>`);
+  if ($('#bk-close')) $('#bk-close').onclick = () => openTxSheet(null, { type: 'withdraw', bookId: b.id });
+  if ($('#bk-edit')) $('#bk-edit').onclick = () => openTxSheet(b.tx);
+  if ($('#bk-renew')) $('#bk-renew').onclick = () => openRenewSheet(b);
+}
+
+function openRenewSheet(b) {
+  const start = b.maturity;
+  openSheet(`<h3>Tái tục sổ<button data-close>✕</button></h3>
+    <p class="small muted" style="margin-top:0">Tất toán sổ cũ ngày ${fmtDate(start)} và mở sổ mới cùng ngày.</p>
+    <div class="field"><label>Lãi thực nhận kỳ cũ</label><input class="input" id="rn-int" inputmode="numeric" value="${nf.format(b.expected)}"></div>
+    <div class="field"><label>Tiền lãi</label><div class="mseg"><button type="button" data-rn="in" class="on">Nhập vào gốc</button><button type="button" data-rn="out">Rút ra (về ${METHOD[methodOf(b.tx)].label.toLowerCase()})</button></div></div>
+    <div class="row2"><div class="field"><label>Kỳ hạn mới</label><select class="input" id="rn-term">${TERMS.filter(Boolean).map((m) => `<option value="${m}" ${m === b.termMonths ? 'selected' : ''}>${termLabel(m)}</option>`).join('')}</select></div>
+      <div class="field"><label>Lãi suất mới (%/năm)</label><input class="input" id="rn-rate" inputmode="decimal" value="${String(b.rate).replace('.', ',')}"></div></div>
+    <div class="raw" id="rn-sum"></div>
+    <button class="btn" id="rn-go">Tái tục</button>`);
+  let mode = 'in';
+  moneyInput($('#rn-int'));
+  const calc = () => {
+    const int = parseMoney($('#rn-int').value), term = +$('#rn-term').value, rate = parseQty($('#rn-rate').value);
+    const principal = b.principal + (mode === 'in' ? int : 0);
+    const mat = addMonths(start, term);
+    const exp = calcInterest(principal, rate, start, mat);
+    $('#rn-sum').innerHTML = `Sổ mới: gốc <b>${fmt(principal)}</b> · ${termLabel(term)} · ${fmtN(rate, 2)}%<br>Đáo hạn <b>${fmtDate(mat)}</b> · lãi dự kiến <b class="pos">+${fmt(exp)}</b>`;
+    return { int, term, rate, principal, mat, exp };
+  };
+  $$('[data-rn]').forEach((x) => x.onclick = () => { mode = x.dataset.rn; $$('[data-rn]').forEach((y) => y.classList.toggle('on', y === x)); calc(); });
+  ['#rn-int', '#rn-rate'].forEach((i) => $(i).addEventListener('input', calc)); $('#rn-term').onchange = calc;
+  calc();
+  $('#rn-go').onclick = async () => {
+    const c = calc();
+    const method = methodOf(b.tx);
+    try {
+      await api('/api/txs', { method: 'POST', body: { type: 'withdraw', bookId: b.id, amount: b.principal + c.int, principal: b.principal, time: start, member: b.member, method, note: 'Tái tục ' + b.name } });
+      await api('/api/txs', { method: 'POST', body: { type: 'save', amount: c.principal, time: start, member: b.member, method, bookName: b.tx.bookName, bank: b.bank, termMonths: c.term, rate: c.rate, maturity: c.mat, expectedInterest: c.exp, note: 'Tái tục' } });
+      closeSheet(); await loadState(true); render(); toast('Đã tái tục sổ ' + b.name);
+    } catch (e) { toast(e.message); }
+  };
+}
+
 function monthTxs(key) {
   return S.data.txs.filter((t) => ym(new Date(t.time)) === key);
 }
@@ -410,8 +512,11 @@ function txRowHTML(t) {
       <div class="mid"><div class="t1">${title}${t.bankIn || t.bankOut ? '<span class="badge bank">NH ✓</span>' : ''}</div><div class="t2">${esc(sub)}</div></div>
       <div class="amt num">${fmtN(t.amount)}<small>Chuyển nội bộ</small></div></div>`;
   }
-  const title = (t.type === 'income' || t.type === 'expense') ? (t.category || (t.pending ? 'Chưa phân loại' : ty.label)) : ty.label +
-    (t.qty ? (t.type.startsWith('gold') ? ` ${fmtN(t.qty, 3)} chỉ` : ` ${fmtN(t.qty, 2)} USD`) : '');
+  const bookOf = (id) => S.data.txs.find((x) => x.id === id);
+  const bk = t.type === 'save' ? t : t.type === 'withdraw' && t.bookId ? bookOf(t.bookId) : null;
+  const title = (t.type === 'income' || t.type === 'expense') ? (t.category || (t.pending ? 'Chưa phân loại' : ty.label))
+    : bk ? `${t.type === 'save' ? 'Gửi' : 'Tất toán'} ${bk.bookName || bk.bank || 'sổ tiết kiệm'}${t.type === 'save' && bk.termMonths ? ' · ' + bk.termMonths + 'T' : ''}`
+    : ty.label + (t.qty ? (t.type.startsWith('gold') ? ` ${fmtN(t.qty, 3)} chỉ` : ` ${fmtN(t.qty, 2)} USD`) : '');
   const sub = [fmtTime(t.time), t.member, METHOD[methodOf(t)].label, t.note].filter(Boolean).join(' · ');
   const cls = ty.sign > 0 ? 'pos' : '';
   return `<div class="tx" data-id="${esc(t.id)}"><div class="ic">${iconOf(t)}</div>
@@ -432,6 +537,7 @@ function renderHome() {
   app.innerHTML = `
     ${header(S.data.family.name, 'Tổng quan tài chính gia đình')}
     ${pend.length ? `<div class="banner" id="pend"><span>🔔 ${pend.length} giao dịch từ ngân hàng chờ phân loại</span>›</div>` : ''}
+    ${books().filter((b) => !b.close && b.daysLeft != null && b.daysLeft <= 7).map((b) => `<div class="banner" data-bookb="${esc(b.id)}"><span>⏰ Sổ ${esc(b.name)} ${b.daysLeft <= 0 ? 'đã đến hạn ' + fmtDate(b.maturity) : `đáo hạn ${fmtDate(b.maturity)} (còn ${b.daysLeft} ngày)`} · lãi ${fmtShort(b.expected)}</span>›</div>`).join('')}
     ${(S.data.unparsed || []).length ? `<div class="banner" id="unp"><span>⚠️ ${S.data.unparsed.length} tin nhắn ngân hàng chưa đọc được</span>›</div>` : ''}
     <div class="card">
       <div class="hero-label">Tổng tài sản ước tính</div>
@@ -462,6 +568,7 @@ function renderHome() {
   bindTxRows();
   if ($('#pend')) $('#pend').onclick = () => { S.filter = 'pending'; location.hash = '#/txs'; };
   if ($('#unp')) $('#unp').onclick = () => openUnparsedSheet();
+  $$('[data-bookb]').forEach((el) => el.onclick = () => openBookSheet(books().find((b) => b.id === el.dataset.bookb)));
   $('#rate-gold').onclick = () => openPriceSheet('gold');
   $('#rate-usd').onclick = () => openPriceSheet('usd');
   $('#toggle-table').onclick = () => { S.showTable = !S.showTable; render(); };
@@ -562,6 +669,8 @@ function renderAssets() {
   const sum = Math.max(1, Math.max(0, h.cashTotal) + Math.max(0, h.bankTotal) + Math.max(0, h.savings) + Math.max(0, h.goldValue) + Math.max(0, h.usdValue));
   const pc = (v) => Math.round(Math.max(0, v) / sum * 100) + '%';
   const st = S.data.family.settings;
+  const allBooks = books();
+  const bk = { open: allBooks.filter((b) => !b.close), closed: allBooks.filter((b) => b.close) };
   app.innerHTML = `${header('Tài sản', 'Tổng ' + fmt(h.total))}
     <div class="card">${allocationHTML(h)}</div>
     ${ratesHTML(p)}
@@ -572,7 +681,13 @@ function renderAssets() {
       <div style="margin-top:8px">${walletsHTML(h)}</div>
       ${Object.values(h.wallets).some((w) => w.cash < 0 || w.bank < 0) ? '<div class="small neg" style="margin-top:6px">Có ví bị âm — có thể chưa nhập số dư ban đầu của người đó.</div>' : ''}</div>
     <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s3)"></span><span class="grow">Tiết kiệm</span><span class="val num">${fmtShort(h.savings)}</span></div>
-      <div class="kv"><span>Tiền gốc đang gửi</span><b class="num">${fmt(h.savings)}</b></div><div class="kv"><span>Lãi đã nhận</span><b class="num pos">${fmt(h.interest)}</b></div><div class="kv"><span>Tỉ trọng</span><b>${pc(h.savings)}</b></div></div>
+      <div class="kv"><span>Tiền gốc đang gửi</span><b class="num">${fmt(h.savings)}</b></div>
+      <div class="kv"><span>Lãi dự kiến các sổ đang mở</span><b class="num pos">+${fmt(bk.open.reduce((s, b) => s + b.expected, 0))}</b></div>
+      <div class="kv"><span>Lãi tạm tính đến hôm nay</span><b class="num">${fmt(bk.open.reduce((s, b) => s + b.accrued, 0))}</b></div>
+      <div class="kv"><span>Lãi đã nhận</span><b class="num pos">${fmt(h.interest)}</b></div><div class="kv"><span>Tỉ trọng</span><b>${pc(h.savings)}</b></div>
+      <div style="margin-top:10px">${bk.open.map(bookCardHTML).join('') || '<div class="muted small">Chưa có sổ nào đang mở.</div>'}</div>
+      <button class="btn sm" id="bk-new" style="margin-top:4px">+ Mở sổ tiết kiệm</button>
+      ${bk.closed.length ? `<details class="help" style="margin-top:8px"><summary>Sổ đã tất toán (${bk.closed.length})</summary>${bk.closed.map(bookCardHTML).join('')}</details>` : ''}</div>
     <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s4)"></span><span class="grow">Vàng</span><span class="val num">${fmtShort(h.goldValue)}</span></div>
       <div class="kv"><span>Đang giữ</span><b class="num">${fmtN(g.qty, 3)} chỉ${g.qty >= 10 ? ` (${fmtN(g.qty / 10, 2)} lượng)` : ''}</b></div>
       <div class="kv"><span>Giá vốn trung bình</span><b class="num">${fmt(goldAvg)}/chỉ</b></div>
@@ -593,6 +708,8 @@ function renderAssets() {
   $('#rate-gold').onclick = () => openPriceSheet('gold');
   $('#rate-usd').onclick = () => openPriceSheet('usd');
   $('#opening').onclick = openOpeningSheet;
+  $('#bk-new').onclick = () => openTxSheet(null, { type: 'save', method: 'bank' });
+  $$('[data-book]').forEach((el) => el.onclick = () => openBookSheet(allBooks.find((b) => b.id === el.dataset.book)));
   $('#refresh').onclick = async () => { toast('Đang cập nhật…'); await loadRates(true); render(); toast(S.rates && S.rates.errors && S.rates.errors.length ? 'Một số nguồn giá lỗi, có thể nhập tay' : 'Đã cập nhật'); };
   $('#goldType').onchange = (e) => saveSettings({ goldType: e.target.value });
 }
@@ -754,6 +871,16 @@ function moneyInput(el) {
 function openTxSheet(tx, preset = {}) {
   const editing = !!tx;
   const t = tx ? { ...tx, method: methodOf(tx) } : { type: preset.type || 'expense', amount: preset.amount || 0, time: preset.time || new Date().toISOString(), category: '', note: preset.note || '', member: S.data.me.member, method: preset.method || 'cash' };
+  if (!tx && preset.bookId) {
+    const b = books().find((x) => x.id === preset.bookId);
+    if (b) {
+      const matured = b.daysLeft != null && b.daysLeft <= 0;
+      Object.assign(t, { bookId: b.id, member: b.member, method: methodOf(b.tx), principal: b.principal,
+        amount: b.principal + (matured || !b.maturity ? (b.maturity ? b.expected : b.accrued) : 0),
+        time: matured && b.maturity ? b.maturity : new Date().toISOString() });
+    }
+  }
+  if (t.type === 'save' && !tx) Object.assign(t, { termMonths: 6, rate: 0, bookName: '', bank: '' });
   const cats = S.data.family.settings.categories;
   const p = prices();
   const members = [...new Set([...S.data.members, t.member, t.toMember].filter(Boolean))];
@@ -778,9 +905,24 @@ function openTxSheet(tx, preset = {}) {
           <div class="field"><label>${isGold ? 'Số chỉ' : 'Số USD'}</label><input class="input" id="f-qty" inputmode="decimal" value="${t.qty ? String(t.qty).replace('.', ',') : ''}" placeholder="${isGold ? 'VD: 2 hoặc 0,5' : 'VD: 100'}"></div>
           <div class="field"><label>${isGold ? 'Giá 1 chỉ' : 'Tỷ giá'}</label><input class="input" id="f-unit" inputmode="numeric" value="${unitPrice ? nf.format(unitPrice) : ''}"></div></div>
           ${isGold ? '<div class="small muted" style="margin:-8px 0 12px">1 lượng = 10 chỉ. Giá gợi ý lấy theo bảng giá hiện tại.</div>' : ''}` : ''}
-      <div class="field"><label>${isQty ? 'Thành tiền (VND)' : t.type === 'withdraw' ? 'Số tiền nhận về (gốc + lãi)' : 'Số tiền (VND)'}</label>
+      <div class="field"><label>${isQty ? 'Thành tiền (VND)' : t.type === 'withdraw' ? 'Số tiền nhận về (gốc + lãi)' : t.type === 'save' ? 'Số tiền gửi (gốc)' : 'Số tiền (VND)'}</label>
         <input class="input amount-in num" id="f-amount" inputmode="numeric" value="${t.amount ? nf.format(t.amount) : ''}" placeholder="0" ${isQty ? '' : 'autofocus'}>
         ${isQty ? '' : `<div class="quick"><button data-q="000">,000</button><button data-add="50000">+50k</button><button data-add="100000">+100k</button><button data-add="500000">+500k</button><button data-add="1000000">+1tr</button><button data-q="C">Xóa</button></div>`}</div>
+      ${t.type === 'save' ? `<div class="transfer-box">
+          <div class="row2"><div class="field"><label>Tên sổ / ngân hàng</label><input class="input" id="f-bk-name" list="banklist" value="${esc(t.bookName || t.bank || '')}" placeholder="VD: VCB, Techcombank"></div>
+            <div class="field"><label>Kỳ hạn</label><select class="input" id="f-bk-term">${TERMS.map((m) => `<option value="${m}" ${m === (t.termMonths || 0) ? 'selected' : ''}>${termLabel(m)}</option>`).join('')}</select></div></div>
+          <datalist id="banklist">${['Vietcombank', 'BIDV', 'VietinBank', 'Agribank', 'Techcombank', 'MB', 'ACB', 'VPBank', 'TPBank', 'Sacombank', 'VIB', 'HDBank', 'SHB', 'OCB', 'MSB', 'SeABank', 'Cake', 'Timo'].map((x) => `<option>${x}</option>`).join('')}</datalist>
+          <div class="row2"><div class="field"><label>Lãi suất (%/năm)</label><input class="input" id="f-bk-rate" inputmode="decimal" value="${t.rate ? String(t.rate).replace('.', ',') : ''}" placeholder="VD: 5,2"></div>
+            <div class="field"><label>Ngày đáo hạn</label><input class="input" type="date" id="f-bk-mat" value="${t.maturity ? toDateInput(t.maturity) : ''}" style="font-size:14px"></div></div>
+          <div class="field" style="margin-bottom:4px"><label>Lãi dự kiến (tự tính, sửa được)</label><input class="input" id="f-bk-int" inputmode="numeric" value="${t.expectedInterest ? nf.format(t.expectedInterest) : ''}"></div>
+          <div class="small muted" id="f-bk-sum"></div>
+        </div>` : ''}
+      ${t.type === 'withdraw' ? (() => {
+        const open = books().filter((b) => !b.close || b.id === t.bookId);
+        return open.length ? `<div class="field"><label>Tất toán sổ nào?</label><select class="input" id="f-bk-pick" style="font-size:15px">
+          <option value="">— Không theo sổ —</option>${open.map((b) => `<option value="${esc(b.id)}" ${b.id === t.bookId ? 'selected' : ''}>${esc(b.name)} · ${fmtShort(b.principal)}${b.maturity ? ' · ĐH ' + fmtDate(b.maturity) : ''}</option>`).join('')}</select>
+          ${t.bookId && (() => { const b = open.find((x) => x.id === t.bookId); return b && b.daysLeft > 0 ? `<div class="small warn" style="margin-top:6px">Sổ chưa đến hạn (còn ${b.daysLeft} ngày) — rút trước hạn thường chỉ được lãi không kỳ hạn. Hãy nhập số tiền thực nhận.</div>` : ''; })() || ''}</div>` : '';
+      })() : ''}
       ${t.type === 'withdraw' ? `<div class="field"><label>Trong đó tiền gốc (để trống nếu không có lãi)</label><input class="input" id="f-principal" inputmode="numeric" value="${t.principal && t.principal !== t.amount ? nf.format(t.principal) : ''}"></div>` : ''}
       ${isTr ? `<div class="transfer-box">
           <label>Người chuyển</label><select class="input" id="f-member" style="font-size:15px;margin-bottom:6px">${memberOpts(t.member)}</select>${mseg('data-mfrom', t.method)}
@@ -790,7 +932,7 @@ function openTxSheet(tx, preset = {}) {
         </div>` : `<div class="field"><label>${methodLabel}</label>${mseg('data-method', t.method)}</div>`}
       ${catList ? `<div class="field"><label>Danh mục</label><div class="cats">${catList.map((c) => `<button data-cat="${esc(c)}" class="${t.category === c ? 'on' : ''}">${CAT_ICON[c] || ''} ${esc(c)}</button>`).join('')}</div></div>` : ''}
       <div class="${isTr ? '' : 'row2'}">
-        <div class="field"><label>Thời gian</label><input class="input" type="datetime-local" id="f-time" value="${toLocalInput(t.time)}" style="font-size:14px"></div>
+        <div class="field"><label>${t.type === 'save' ? 'Ngày gửi' : 'Thời gian'}</label><input class="input" type="datetime-local" id="f-time" value="${toLocalInput(t.time)}" style="font-size:14px"></div>
         ${isTr ? '' : `<div class="field"><label>Của ai</label><select class="input" id="f-member" style="font-size:14px">${memberOpts(t.member)}</select></div>`}
       </div>
       <div class="field"><label>Ghi chú</label><input class="input" id="f-note" value="${esc(t.note)}" placeholder="VD: đi chợ Bến Thành"></div>
@@ -805,6 +947,12 @@ function openTxSheet(tx, preset = {}) {
       const tv = $('#f-time').value; if (tv) t.time = new Date(tv).toISOString();
       if ($('#f-qty')) t.qty = parseQty($('#f-qty').value);
       if ($('#f-principal')) t.principal = parseMoney($('#f-principal').value) || undefined;
+      if ($('#f-bk-name')) {
+        t.bookName = $('#f-bk-name').value.trim(); t.bank = t.bookName;
+        t.termMonths = +$('#f-bk-term').value; t.rate = parseQty($('#f-bk-rate').value);
+        const mv = $('#f-bk-mat').value; t.maturity = mv ? new Date(mv + 'T09:00:00').toISOString() : null;
+        t.expectedInterest = parseMoney($('#f-bk-int').value);
+      }
     };
     moneyInput($('#f-amount'));
     const pick = (attr, key) => $$(`[${attr}]`).forEach((b) => b.onclick = () => {
@@ -821,10 +969,42 @@ function openTxSheet(tx, preset = {}) {
       draw();
     });
     if ($('#f-principal')) moneyInput($('#f-principal'));
+    if ($('#f-bk-name')) {
+      // tự tính ngày đáo hạn và lãi dự kiến; nếu người dùng tự sửa thì giữ nguyên
+      const mat = $('#f-bk-mat'), int = $('#f-bk-int');
+      moneyInput(int);
+      let matManual = !!(tx && tx.maturity && tx.termMonths && toDateInput(addMonths(tx.time, tx.termMonths)) !== toDateInput(tx.maturity));
+      let intManual = !!(tx && tx.expectedInterest);
+      const recalc = () => {
+        const amount = parseMoney($('#f-amount').value), term = +$('#f-bk-term').value, rate = parseQty($('#f-bk-rate').value);
+        const tv = $('#f-time').value ? new Date($('#f-time').value).toISOString() : new Date().toISOString();
+        if (!matManual) mat.value = term ? toDateInput(addMonths(tv, term)) : '';
+        if (!intManual) int.value = amount && rate && mat.value ? nf.format(calcInterest(amount, rate, tv, new Date(mat.value + 'T09:00:00').toISOString())) : '';
+        const e = parseMoney(int.value);
+        $('#f-bk-sum').innerHTML = amount && e ? `Đến hạn nhận về: <b>${fmt(amount + e)}</b>` : '';
+      };
+      mat.oninput = () => { matManual = !!mat.value; recalc(); };
+      int.addEventListener('input', () => { intManual = !!int.value; recalc(); });
+      $('#f-bk-term').onchange = () => { matManual = false; recalc(); };
+      ['#f-bk-rate', '#f-time'].forEach((i) => $(i).addEventListener('input', recalc));
+      $('#f-amount').addEventListener('money', recalc);
+      recalc();
+    }
+    if ($('#f-bk-pick')) $('#f-bk-pick').onchange = (e) => {
+      sync();
+      const b = books().find((x) => x.id === e.target.value);
+      t.bookId = e.target.value || undefined;
+      if (b) {
+        const matured = b.daysLeft == null || b.daysLeft <= 0;
+        Object.assign(t, { member: b.member, method: methodOf(b.tx), principal: b.principal, amount: b.principal + (matured ? (b.maturity ? b.expected : b.accrued) : 0) });
+      }
+      draw();
+    };
     $$('[data-type]').forEach((b) => b.onclick = () => {
       sync();
       const prev = t.type; t.type = b.dataset.type;
       if (t.type === 'transfer' && prev !== 'transfer' && !t.raw) { t.method = 'bank'; t.toMethod = 'bank'; }
+      if (t.type === 'save' && t.termMonths == null) t.termMonths = 6;
       if ((prev === 'income') !== (t.type === 'income') || !['income', 'expense'].includes(t.type)) t.category = '';
       if (['gold_buy', 'gold_sell', 'usd_buy', 'usd_sell'].includes(t.type) && prev !== t.type) {
         if (prev.slice(0, 3) !== t.type.slice(0, 3)) t.qty = 0;
@@ -858,7 +1038,10 @@ function openTxSheet(tx, preset = {}) {
       if ((t.type === 'expense' || t.type === 'income') && !t.category) return toast('Chọn danh mục');
       if (t.type === 'transfer' && (!t.toMember || t.toMember === '__new')) return toast('Chọn người nhận');
       if (t.type === 'transfer' && t.toMember === t.member && t.toMethod === t.method) return toast('Người chuyển và nhận trùng nhau');
+      if (t.type === 'save' && t.termMonths && !t.maturity) return toast('Nhập ngày đáo hạn');
       const body = { type: t.type, method: t.method, toMember: t.toMember, toMethod: t.toMethod, amount: t.amount, qty: t.qty, principal: t.principal, time: t.time, category: t.category, note: t.note, member: t.member, source: t._src };
+      if (t.type === 'save') Object.assign(body, { bookName: t.bookName, bank: t.bank, termMonths: t.termMonths, rate: t.rate, maturity: t.maturity, expectedInterest: t.expectedInterest });
+      if (t.type === 'withdraw') body.bookId = t.bookId || null;
       const btn = $('#f-save'); btn.disabled = true;
       try {
         let r = {};

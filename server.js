@@ -7,17 +7,18 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { Store } = require('./lib/store');
+const { createStore } = require('./lib/store');
 const { getRates } = require('./lib/rates');
 const { parseBankMessage } = require('./lib/bankparse');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'db.json');
 const PUBLIC = path.join(__dirname, 'public');
-const store = new Store(DATA_FILE);
+const store = createStore({ databaseUrl: process.env.DATABASE_URL, dataFile: DATA_FILE });
 
 // nâng cấp dữ liệu cũ: số dư tiền mặt chung -> ví của quản trị viên; giao dịch chưa có hình thức
-for (const f of Object.values(store.data.families)) {
+function migrate() {
+ for (const f of Object.values(store.data.families)) {
   const o = f.settings.opening || (f.settings.opening = {});
   if (!o.wallets) {
     const owner = (f.devices.find((d) => d.owner) || f.devices[0] || {}).member || 'Chung';
@@ -25,6 +26,7 @@ for (const f of Object.values(store.data.families)) {
     delete o.cash;
   }
   for (const t of f.txs) if (!t.method) t.method = t.source === 'bank' ? 'bank' : 'cash';
+ }
 }
 
 /* ------------------------------------------------------------------ helpers */
@@ -112,7 +114,7 @@ const clientIp = (req) => (req.headers['x-forwarded-for'] || '').split(',')[0].t
 function bump(f) {
   f.rev = (f.rev || 0) + 1;
   f.updatedAt = now();
-  store.save();
+  store.save(f.id);
 }
 
 function newDevice(body, { owner = false, approved = true, ua = '' } = {}) {
@@ -185,6 +187,26 @@ function validateTx(b, existing = {}) {
   t.note = str(b.note ?? existing.note, 300);
   if (b.member != null) t.member = str(b.member, 30);
   if (b.pending != null) t.pending = !!b.pending;
+  // sổ tiết kiệm: thông tin nằm trên giao dịch "Gửi tiết kiệm"
+  const BOOK = ['bookName', 'bank', 'termMonths', 'rate', 'maturity', 'expectedInterest'];
+  if (type === 'save') {
+    const v = (k) => (k in b ? b[k] : existing[k]);
+    t.bookName = str(v('bookName'), 60);
+    t.bank = str(v('bank'), 40);
+    const term = Math.round(Number(v('termMonths')) || 0);
+    t.termMonths = Math.min(120, Math.max(0, term));
+    const rate = Number(v('rate')) || 0;
+    if (rate < 0 || rate > 50) throw new HttpError(400, 'Lãi suất không hợp lệ');
+    t.rate = Math.round(rate * 1000) / 1000;
+    const mat = v('maturity') ? new Date(v('maturity')) : null;
+    if (mat && isNaN(mat)) throw new HttpError(400, 'Ngày đáo hạn không hợp lệ');
+    t.maturity = mat ? mat.toISOString() : null;
+    t.expectedInterest = Math.max(0, Math.round(Number(v('expectedInterest')) || 0));
+  } else for (const k of BOOK) delete t[k];
+  if (type === 'withdraw') {
+    const bid = 'bookId' in b ? b.bookId : existing.bookId;
+    if (bid) t.bookId = str(bid, 20); else delete t.bookId;
+  } else delete t.bookId;
   if (type === 'transfer') {
     t.toMember = str(b.toMember ?? existing.toMember, 30);
     t.toMethod = b.toMethod ?? existing.toMethod ?? 'bank';
@@ -207,6 +229,16 @@ function validateTx(b, existing = {}) {
  */
 const MATCH_WINDOW = 3 * 86400e3;
 const near = (a, b) => Math.abs(new Date(a) - new Date(b)) <= MATCH_WINDOW;
+
+function checkBook(f, t) {
+  if (t.type !== 'withdraw' || !t.bookId) return;
+  const book = f.txs.find((x) => x.id === t.bookId && x.type === 'save');
+  if (!book) throw new HttpError(400, 'Không tìm thấy sổ tiết kiệm');
+  if (f.txs.some((x) => x.type === 'withdraw' && x.bookId === t.bookId && x.id !== t.id))
+    throw new HttpError(400, 'Sổ này đã được tất toán');
+  if (!t.principal || t.principal === t.amount) t.principal = Math.min(book.amount, t.amount);
+  if (t.principal > t.amount) throw new HttpError(400, 'Tiền nhận về phải ≥ tiền gốc');
+}
 
 function absorbPendingForTransfer(f, tr) {
   let n = 0;
@@ -248,7 +280,7 @@ function auth(req) {
   if (t - (seenAt.get(d.id) || 0) > 60_000) {
     d.lastSeen = now();
     seenAt.set(d.id, t);
-    store.save();
+    store.save(f.id);
   }
   return { f, d };
 }
@@ -291,7 +323,7 @@ route('POST', '/api/family', async (req) => {
   };
   store.data.families[f.id] = f;
   store.reindex();
-  store.save();
+  store.save(f.id);
   return { token };
 });
 
@@ -327,6 +359,7 @@ route('POST', '/api/txs', async (req) => {
   const b = await readJSON(req);
   const t = validateTx(b);
   t.id = id(8);
+  checkBook(f, t);
   t.member = t.member || d.member;
   t.deviceId = d.id;
   t.source = b.source === 'paste' ? 'paste' : 'manual';
@@ -345,6 +378,7 @@ route('PUT', '/api/txs/:id', async (req, p) => {
   const i = f.txs.findIndex((x) => x.id === p.id);
   if (i < 0) throw new HttpError(404, 'Không tìm thấy giao dịch');
   const t = validateTx(b, f.txs[i]);
+  checkBook(f, t);
   if (b.pending == null) t.pending = false;
   t.updatedAt = now();
   t.updatedBy = d.member;
@@ -364,6 +398,8 @@ route('DELETE', '/api/txs/:id', async (req, p) => {
   const { f } = auth(req);
   const i = f.txs.findIndex((x) => x.id === p.id);
   if (i < 0) throw new HttpError(404, 'Không tìm thấy giao dịch');
+  if (f.txs[i].type === 'save' && f.txs.some((x) => x.type === 'withdraw' && x.bookId === p.id))
+    throw new HttpError(400, 'Sổ này đã tất toán — hãy xóa giao dịch tất toán trước');
   f.txs.splice(i, 1);
   bump(f);
   return { ok: true, rev: f.rev };
@@ -567,7 +603,7 @@ async function hookHandler(req, p, q) {
 route('POST', '/hook/:token', hookHandler);
 route('GET', '/hook/:token', hookHandler);
 
-route('GET', '/api/health', async () => ({ ok: true, time: now() }));
+route('GET', '/api/health', async () => ({ ok: true, time: now(), storage: store.kind.startsWith('file') ? 'file' : 'postgres' }));
 
 /* ------------------------------------------------------------------ static */
 
@@ -633,9 +669,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-function shutdown() {
+async function shutdown() {
   try {
-    store.flush();
+    await (store.close ? store.close() : store.flush());
+  } catch (e) {
+    console.error(e);
   } finally {
     process.exit(0);
   }
@@ -643,9 +681,28 @@ function shutdown() {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-if (require.main === module) {
-  server.listen(PORT, () => console.log(`Sổ Thu Chi Gia Đình chạy tại http://localhost:${PORT}`));
+async function start() {
+  await store.init();
+  migrate();
+  server.listen(PORT, () => console.log(`Sổ Thu Chi Gia Đình chạy tại cổng ${PORT} (lưu trữ: ${store.kind})`));
   getRates().catch(() => {});
+
+  if (!process.env.DATABASE_URL && process.env.RENDER)
+    console.warn('CẢNH BÁO: chưa đặt DATABASE_URL – dữ liệu sẽ MẤT khi Render khởi động lại!');
+
+  // Render gói free "ngủ" sau 15 phút không có truy cập -> tự gọi mình mỗi 10 phút để luôn thức
+  // (750 giờ miễn phí/tháng đủ chạy 24/7 cho 1 dịch vụ). Tắt bằng KEEP_AWAKE=0.
+  const selfUrl = process.env.RENDER_EXTERNAL_URL || process.env.KEEP_AWAKE_URL;
+  if (selfUrl && process.env.KEEP_AWAKE !== '0') {
+    setInterval(() => fetch(selfUrl.replace(/\/$/, '') + '/api/health').catch(() => {}), 10 * 60 * 1000).unref();
+  }
 }
 
-module.exports = { server, store };
+if (require.main === module) {
+  start().catch((e) => {
+    console.error('Không khởi động được:', e.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { server, store, start };

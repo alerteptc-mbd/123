@@ -14,14 +14,44 @@ Webapp quản lý thu chi cho cả nhà, giao diện tối ưu cho điện tho�
   - *Thủ công*: nút **Dán tin nhắn ngân hàng** khi thêm giao dịch.
   - Đọc được mẫu tin của VCB, MB, VietinBank, BIDV, Techcombank, ACB… (bộ đọc dựa trên dấu +/- và từ khóa, không phụ thuộc từng ngân hàng). Tin không đọc được được giữ lại để xử lý tay.
 - **Gia đình qua mã**: người tạo nhận mã 8 ký tự; ai nhập mã sẽ vào xem/nhập chung. **Quản lý thiết bị**: xem danh sách thiết bị và lần hoạt động cuối, gỡ thiết bị, cấp quyền quản trị, bật **duyệt thiết bị mới**, đổi mã.
+- **Sổ tiết kiệm**: mở sổ với ngân hàng, kỳ hạn, lãi suất, ngày gửi → app tự tính **ngày đáo hạn** và **lãi dự kiến** (gốc × lãi suất × số ngày / 365, sửa tay được). Theo dõi tiến độ từng sổ, lãi tạm tính đến hôm nay, cảnh báo trên Tổng quan khi sổ còn ≤ 7 ngày hoặc đã đến hạn. **Tất toán** (điền sẵn gốc + lãi, về tiền mặt/tài khoản của người đứng tên) hoặc **tái tục** (lãi nhập gốc hoặc rút ra, đổi kỳ hạn/lãi suất mới).
 - Tài sản: giá vốn trung bình vàng/USD, lãi/lỗ tạm tính, số dư ban đầu, giá nhập tay khi nguồn giá lỗi.
 - Xuất CSV (mở bằng Excel), sao lưu JSON, chế độ tối, tự đồng bộ giữa các máy (15 giây).
 
+## Đưa lên mạng miễn phí (Render + Neon) — khoảng 10 phút
+
+Cần 2 tài khoản miễn phí, không cần thẻ: **Neon** (cơ sở dữ liệu PostgreSQL, lưu dữ liệu vĩnh viễn) và **Render** (chạy web).
+
+**Bước 1 – Tạo cơ sở dữ liệu (Neon)**
+1. Vào https://neon.tech → *Sign up* (đăng nhập bằng Google/GitHub).
+2. Tạo project: tên tùy ý, *Region* chọn **AWS Asia Pacific (Singapore)**.
+3. Ở màn hình *Connect* / *Connection string*, bấm sao chép chuỗi dạng
+   `postgresql://user:matkhau@ep-xxx.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`.
+
+**Bước 2 – Chạy web (Render)**
+1. Vào https://render.com → *Get Started* → đăng nhập **bằng GitHub** (tài khoản chứa repo này).
+2. Mở link: https://render.com/deploy?repo=https://github.com/alerteptc-mbd/123
+   (hoặc *New* → *Blueprint* → chọn repo `alerteptc-mbd/123`, nhánh `claude/vibrant-pascal-jlbzi7`).
+3. Render đọc file `render.yaml` và hỏi biến **DATABASE_URL** → dán chuỗi Neon ở bước 1 → *Apply / Deploy*.
+4. Đợi 2–3 phút đến khi trạng thái *Live*. Địa chỉ app dạng `https://so-thu-chi-xxxx.onrender.com`.
+
+**Bước 3 – Dùng**
+- Mở địa chỉ trên điện thoại → *Tạo gia đình mới* → gửi mã cho người nhà.
+- Chọn *Thêm vào màn hình chính* để dùng như app.
+- Địa chỉ webhook thông báo ngân hàng (mục Gia đình) giờ là địa chỉ `onrender.com` thật, dùng được cho MacroDroid / Phím tắt.
+
+**Lưu ý gói miễn phí**
+- Render free "ngủ" sau 15 phút không ai dùng; app tự gọi chính nó mỗi 10 phút để luôn thức (750 giờ miễn phí/tháng đủ chạy 24/7 cho 1 dịch vụ). Nếu lần đầu mở mất ~30 giây là đang thức dậy.
+- Mỗi lần cập nhật code lên nhánh, Render tự deploy lại; dữ liệu nằm ở Neon nên không mất.
+- Neon free: 0,5 GB — đủ cho hàng trăm nghìn giao dịch.
+- Sao lưu định kỳ bằng nút *Sao lưu toàn bộ (JSON)* trong mục Gia đình.
+
 ## Chạy
 
-Cần Node.js ≥ 18, **không cần cài thư viện**.
+Cần Node.js ≥ 18. Chạy `npm install` một lần (thư viện `pg` cho PostgreSQL).
 
 ```bash
+npm install
 npm start            # http://localhost:3000
 PORT=8080 DATA_FILE=/duong/dan/db.json npm start
 npm test             # kiểm thử bộ đọc tin nhắn ngân hàng
@@ -34,7 +64,9 @@ docker build -t thuchi .
 docker run -d -p 3000:3000 -v thuchi-data:/data --name thuchi thuchi
 ```
 
-Dữ liệu lưu trong 1 file JSON (`data/db.json`), tự sao lưu mỗi ngày vào `data/backup/` (giữ 14 bản).
+Dữ liệu:
+- Không đặt `DATABASE_URL`: lưu trong file `data/db.json`, tự sao lưu mỗi ngày vào `data/backup/` (giữ 14 bản).
+- Có `DATABASE_URL=postgres://...`: lưu vào PostgreSQL (bảng `families`, tự tạo). Dùng cho host không có ổ đĩa bền như Render free.
 
 ### Đưa lên mạng để cả nhà dùng
 
@@ -61,10 +93,11 @@ Tổng tài sản tính vàng theo giá *tiệm mua vào* và USD theo tỷ giá
 ## Cấu trúc
 
 ```
-server.js          API + phục vụ giao diện (node:http, không phụ thuộc)
+server.js          API + phục vụ giao diện (node:http)
 lib/bankparse.js   đọc tin nhắn ngân hàng
 lib/rates.js       lấy giá vàng, tỷ giá
-lib/store.js       lưu trữ file JSON
+lib/store.js       lưu trữ: file JSON hoặc PostgreSQL
+render.yaml        cấu hình deploy Render
 public/            giao diện (HTML/CSS/JS thuần, PWA)
 test/              kiểm thử
 ```

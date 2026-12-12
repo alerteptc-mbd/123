@@ -254,3 +254,10 @@ details.help li { margin-bottom: 4px; }
 .transfer-box .mseg button.on { background: var(--accent-soft); color: var(--accent); }
 .transfer-box select.input { background: var(--card); }
 .transfer-box label { display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }
+
+/* sổ tiết kiệm */
+.book { border: 1px solid var(--line); border-radius: 14px; padding: 12px; margin-bottom: 10px; cursor: pointer; }
+.book .row { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.book.closed { opacity: .75; }
+.book .progress { margin-top: 8px; }
+.warn { color: var(--warn-ink); font-weight: 650; }

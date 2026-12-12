@@ -1,0 +1,18 @@
+# Render Blueprint – web service miễn phí. Dữ liệu lưu ở PostgreSQL (Neon, miễn phí)
+# vì ổ đĩa của gói free bị xóa mỗi lần khởi động lại.
+services:
+  - type: web
+    name: so-thu-chi
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false   # dán chuỗi kết nối Neon khi tạo
+      - key: NODE_VERSION
+        value: "22"
+      - key: TZ
+        value: Asia/Ho_Chi_Minh
