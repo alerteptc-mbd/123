@@ -1,5 +1,5 @@
 // Service worker: cache giao diện để mở nhanh, dữ liệu luôn lấy mới từ máy chủ.
-const CACHE = 'thuchi-v1';
+const CACHE = 'thuchi-v2';
 const SHELL = ['/', '/index.html', '/app.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {

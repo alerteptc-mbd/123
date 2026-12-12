@@ -46,6 +46,7 @@ const parseQty = (s) => { const n = parseFloat(String(s || '').replace(/\s/g, ''
 const TYPES = {
   expense: { label: 'Tiền ra', e: '💸', sign: -1 },
   income: { label: 'Tiền vào', e: '💰', sign: 1 },
+  transfer: { label: 'Chuyển tiền', e: '🔁', sign: 0 },
   gold_buy: { label: 'Mua vàng', e: '🟡', sign: -1 },
   gold_sell: { label: 'Bán vàng', e: '🪙', sign: 1 },
   save: { label: 'Gửi tiết kiệm', e: '🏦', sign: -1 },
@@ -59,6 +60,8 @@ const CAT_ICON = {
   'Điện thoại & Internet': '📶', 'Trả nợ': '📄', 'Lương': '💼', 'Thưởng': '🎉', 'Kinh doanh': '📈',
   'Lãi tiết kiệm': '🏦', 'Được cho/tặng': '🧧', 'Thu nợ': '📥',
 };
+const METHOD = { cash: { label: 'Tiền mặt', short: 'TM', e: '💵' }, bank: { label: 'Chuyển khoản', short: 'CK', e: '🏦' } };
+const methodOf = (t) => t.method || (t.source === 'bank' ? 'bank' : 'cash');
 const iconOf = (t) => (t.type === 'income' || t.type === 'expense') ? (CAT_ICON[t.category] || TYPES[t.type].e) : TYPES[t.type].e;
 
 /* ============================================================ state & api */
@@ -142,7 +145,13 @@ function holdings() {
   const st = S.data.family.settings;
   const o = st.opening || {};
   const txs = [...S.data.txs].sort((a, b) => a.time.localeCompare(b.time));
-  let cash = +o.cash || 0, savings = +o.savings || 0;
+  // ví theo từng người: { 'Bố': { cash, bank }, ... }
+  const wallets = {};
+  const W = (m) => wallets[m || '?'] || (wallets[m || '?'] = { cash: 0, bank: 0 });
+  const add = (m, method, v) => { W(m)[method === 'bank' ? 'bank' : 'cash'] += v; };
+  for (const [m, w] of Object.entries(o.wallets || {})) { add(m, 'cash', +w.cash || 0); add(m, 'bank', +w.bank || 0); }
+  if (o.cash) add('Chung', 'cash', +o.cash); // dữ liệu cũ
+  let savings = +o.savings || 0;
   const g = { qty: +o.goldQty || 0, cost: +o.goldCost || 0, realized: 0 };
   const u = { qty: +o.usdQty || 0, cost: +o.usdCost || 0, realized: 0 };
   let interest = 0;
@@ -155,25 +164,30 @@ function holdings() {
     if (h.qty < 1e-9) { h.qty = 0; h.cost = 0; }
   };
   for (const t of txs) {
+    const m = t.member, me = methodOf(t), a = t.amount;
     switch (t.type) {
-      case 'income': cash += t.amount; break;
-      case 'expense': cash -= t.amount; break;
-      case 'gold_buy': cash -= t.amount; g.qty += t.qty; g.cost += t.amount; break;
-      case 'gold_sell': cash += t.amount; sell(g, t.qty, t.amount); break;
-      case 'usd_buy': cash -= t.amount; u.qty += t.qty; u.cost += t.amount; break;
-      case 'usd_sell': cash += t.amount; sell(u, t.qty, t.amount); break;
-      case 'save': cash -= t.amount; savings += t.amount; break;
+      case 'income': add(m, me, a); break;
+      case 'expense': add(m, me, -a); break;
+      case 'transfer': add(m, me, -a); add(t.toMember, t.toMethod, a); break;
+      case 'gold_buy': add(m, me, -a); g.qty += t.qty; g.cost += a; break;
+      case 'gold_sell': add(m, me, a); sell(g, t.qty, a); break;
+      case 'usd_buy': add(m, me, -a); u.qty += t.qty; u.cost += a; break;
+      case 'usd_sell': add(m, me, a); sell(u, t.qty, a); break;
+      case 'save': add(m, me, -a); savings += a; break;
       case 'withdraw': {
-        const p = t.principal || t.amount;
-        cash += t.amount; savings -= p; interest += t.amount - p; break;
+        const p = t.principal || a;
+        add(m, me, a); savings -= p; interest += a - p; break;
       }
     }
   }
+  for (const k of Object.keys(wallets)) if (!wallets[k].cash && !wallets[k].bank && !S.data.members.includes(k)) delete wallets[k];
+  const cashTotal = Object.values(wallets).reduce((s, w) => s + w.cash, 0);
+  const bankTotal = Object.values(wallets).reduce((s, w) => s + w.bank, 0);
   const p = prices();
   const goldValue = p.gold ? g.qty * p.gold.buy : g.cost;
   const usdValue = p.usd ? u.qty * p.usd.buy : u.cost;
-  const total = cash + savings + goldValue + usdValue;
-  return { cash, savings, gold: g, usd: u, goldValue, usdValue, total, interest, p };
+  const total = cashTotal + bankTotal + savings + goldValue + usdValue;
+  return { wallets, cashTotal, bankTotal, cash: cashTotal + bankTotal, savings, gold: g, usd: u, goldValue, usdValue, total, interest, p };
 }
 
 function monthTxs(key) {
@@ -183,18 +197,20 @@ function monthTxs(key) {
 function monthSummary(key) {
   let income = 0, expense = 0;
   const byCat = new Map(), byMember = new Map();
+  const byMethod = { cash: 0, bank: 0 };
   for (const t of monthTxs(key)) {
     if (t.type === 'income') income += t.amount;
     else if (t.type === 'withdraw' && t.principal && t.amount > t.principal) income += t.amount - t.principal;
     else if (t.type === 'expense') {
       expense += t.amount;
+      byMethod[methodOf(t)] += t.amount;
       const c = t.category || 'Chưa phân loại';
       byCat.set(c, (byCat.get(c) || 0) + t.amount);
       byMember.set(t.member || '?', (byMember.get(t.member || '?') || 0) + t.amount);
     }
   }
   const sortDesc = (m) => [...m.entries()].sort((a, b) => b[1] - a[1]);
-  return { income, expense, net: income - expense, cats: sortDesc(byCat), members: sortDesc(byMember) };
+  return { income, expense, net: income - expense, cats: sortDesc(byCat), members: sortDesc(byMember), byMethod };
 }
 
 /* ============================================================ tooltip */
@@ -295,20 +311,30 @@ function renderPending() {
 
 /* ============================================================ home */
 const ASSET_SERIES = [
-  { key: 'cash', name: 'Tiền mặt & TK', color: 'var(--s1)' },
-  { key: 'savings', name: 'Tiết kiệm', color: 'var(--s2)' },
-  { key: 'usd', name: 'Ngoại tệ (USD)', color: 'var(--s3)' },
+  { key: 'cash', name: 'Tiền mặt', color: 'var(--s1)' },
+  { key: 'bank', name: 'Tài khoản NH', color: 'var(--s2)' },
+  { key: 'savings', name: 'Tiết kiệm', color: 'var(--s3)' },
   { key: 'gold', name: 'Vàng', color: 'var(--s4)' },
+  { key: 'usd', name: 'Ngoại tệ (USD)', color: 'var(--s5)' },
 ];
 
 function allocationHTML(h) {
-  const vals = { cash: Math.max(0, h.cash), savings: Math.max(0, h.savings), usd: Math.max(0, h.usdValue), gold: Math.max(0, h.goldValue) };
+  const vals = { cash: Math.max(0, h.cashTotal), bank: Math.max(0, h.bankTotal), savings: Math.max(0, h.savings), usd: Math.max(0, h.usdValue), gold: Math.max(0, h.goldValue) };
   const sum = Object.values(vals).reduce((a, b) => a + b, 0) || 1;
   const segs = ASSET_SERIES.filter((s) => vals[s.key] > 0).map((s) =>
     `<span class="seg-a" data-tip="${esc(s.name)}|${vals[s.key]}|${(vals[s.key] / sum * 100).toFixed(1)}" style="flex:${vals[s.key]};background:${s.color}"></span>`).join('');
   const legend = ASSET_SERIES.map((s) => `<div class="li"><span class="sw" style="background:${s.color}"></span><div>
       <div class="nm">${s.name}</div><div class="vl num">${fmtShort(vals[s.key])} <span class="pc">${Math.round(vals[s.key] / sum * 100)}%</span></div></div></div>`).join('');
   return `<div class="alloc" role="img" aria-label="Tỉ lệ tài sản">${segs}</div><div class="legend">${legend}</div>`;
+}
+
+function walletsHTML(h) {
+  const rows = Object.entries(h.wallets).sort((a, b) => (b[1].cash + b[1].bank) - (a[1].cash + a[1].bank));
+  if (!rows.length) return '<div class="empty">Chưa có ai. Nhập số dư ban đầu ở mục Tài sản.</div>';
+  const c = (v) => `<td class="${v < 0 ? 'neg' : ''}">${fmtShort(v)}</td>`;
+  return `<table class="tbl num"><tr><th>Người</th><th>💵 Tiền mặt</th><th>🏦 Tài khoản</th><th>Tổng</th></tr>
+    ${rows.map(([m, w]) => `<tr><td>${esc(m)}</td>${c(w.cash)}${c(w.bank)}<td><b>${fmtShort(w.cash + w.bank)}</b></td></tr>`).join('')}
+    ${rows.length > 1 ? `<tr><td><b>Cả nhà</b></td>${c(h.cashTotal)}${c(h.bankTotal)}<td><b>${fmtShort(h.cash)}</b></td></tr>` : ''}</table>`;
 }
 
 function ratesHTML(p) {
@@ -375,9 +401,18 @@ function niceMax(v) {
 
 function txRowHTML(t) {
   const ty = TYPES[t.type];
+  if (t.type === 'transfer') {
+    const self = t.member === t.toMember;
+    const flow = `${METHOD[methodOf(t)].e} → ${METHOD[t.toMethod || 'bank'].e}`;
+    const sub = [fmtTime(t.time), flow, t.note].filter(Boolean).join(' · ');
+    const title = self ? `${esc(t.member)}: ${t.toMethod === 'cash' ? 'rút tiền mặt' : 'nộp tiền vào TK'}` : `${esc(t.member || '?')} → ${esc(t.toMember || '?')}`;
+    return `<div class="tx" data-id="${esc(t.id)}"><div class="ic">🔁</div>
+      <div class="mid"><div class="t1">${title}${t.bankIn || t.bankOut ? '<span class="badge bank">NH ✓</span>' : ''}</div><div class="t2">${esc(sub)}</div></div>
+      <div class="amt num">${fmtN(t.amount)}<small>Chuyển nội bộ</small></div></div>`;
+  }
   const title = (t.type === 'income' || t.type === 'expense') ? (t.category || (t.pending ? 'Chưa phân loại' : ty.label)) : ty.label +
     (t.qty ? (t.type.startsWith('gold') ? ` ${fmtN(t.qty, 3)} chỉ` : ` ${fmtN(t.qty, 2)} USD`) : '');
-  const sub = [fmtTime(t.time), t.member, t.note].filter(Boolean).join(' · ');
+  const sub = [fmtTime(t.time), t.member, METHOD[methodOf(t)].label, t.note].filter(Boolean).join(' · ');
   const cls = ty.sign > 0 ? 'pos' : '';
   return `<div class="tx" data-id="${esc(t.id)}"><div class="ic">${iconOf(t)}</div>
     <div class="mid"><div class="t1">${esc(title)}${t.pending ? '<span class="badge">chờ duyệt</span>' : ''}${t.source === 'bank' && !t.pending ? '<span class="badge bank">NH</span>' : ''}</div><div class="t2">${esc(sub)}</div></div>
@@ -403,6 +438,7 @@ function renderHome() {
       <div class="hero num">${fmtN(h.total)} <small>₫</small></div>
       ${allocationHTML(h)}
     </div>
+    <div class="card"><h2>Tiền của từng người <small>tiền mặt / tài khoản</small></h2>${walletsHTML(h)}</div>
     ${ratesHTML(h.p)}
     ${monthBar()}
     <div class="card">
@@ -412,6 +448,7 @@ function renderHome() {
         <div class="tile"><div class="k">Tiền ra</div><div class="v num">${fmtShort(m.expense)}</div></div>
         <div class="tile"><div class="k">Còn lại</div><div class="v num ${m.net >= 0 ? 'pos' : 'neg'}">${fmtShort(m.net)}</div></div>
       </div>
+      ${m.expense ? `<div class="small muted" style="margin-top:10px">Đã chi: 💵 tiền mặt <b>${fmtShort(m.byMethod.cash)}</b> (${Math.round(m.byMethod.cash / m.expense * 100)}%) · 🏦 chuyển khoản <b>${fmtShort(m.byMethod.bank)}</b> (${Math.round(m.byMethod.bank / m.expense * 100)}%)</div>` : ''}
       ${budget ? `<div class="progress ${m.expense > budget ? 'over' : ''}"><span style="width:${Math.min(100, m.expense / budget * 100)}%"></span></div>
         <div class="small muted" style="margin-top:6px">Ngân sách ${fmtShort(budget)} · đã dùng ${Math.round(m.expense / budget * 100)}%${m.expense > budget ? ' — <b class="neg">vượt ' + fmtShort(m.expense - budget) + '</b>' : ''}</div>` : ''}
     </div>
@@ -452,13 +489,16 @@ function renderHome() {
 /* ============================================================ transactions list */
 const FILTERS = [
   ['all', 'Tất cả'], ['pending', 'Chờ duyệt'], ['expense', 'Tiền ra'], ['income', 'Tiền vào'],
-  ['gold', 'Vàng'], ['save', 'Tiết kiệm'], ['usd', 'USD'],
+  ['transfer', 'Chuyển tiền'], ['cash', 'Tiền mặt'], ['bank', 'Chuyển khoản'], ['gold', 'Vàng'], ['save', 'Tiết kiệm'], ['usd', 'USD'],
 ];
 function filterTx(t) {
   switch (S.filter) {
     case 'pending': return t.pending;
     case 'expense': return t.type === 'expense';
     case 'income': return t.type === 'income';
+    case 'transfer': return t.type === 'transfer';
+    case 'cash': return methodOf(t) === 'cash' || (t.type === 'transfer' && t.toMethod === 'cash');
+    case 'bank': return methodOf(t) === 'bank' || (t.type === 'transfer' && t.toMethod === 'bank');
     case 'gold': return t.type.startsWith('gold');
     case 'save': return t.type === 'save' || t.type === 'withdraw';
     case 'usd': return t.type.startsWith('usd');
@@ -468,7 +508,7 @@ function filterTx(t) {
 function renderTxs() {
   const q = S.query.trim().toLowerCase();
   const base = S.filter === 'pending' ? S.data.txs : monthTxs(S.month);
-  const list = base.filter(filterTx).filter((t) => !q || [t.category, t.note, t.member, TYPES[t.type].label].join(' ').toLowerCase().includes(q))
+  const list = base.filter(filterTx).filter((t) => !q || [t.category, t.note, t.member, t.toMember, TYPES[t.type].label].join(' ').toLowerCase().includes(q))
     .sort((a, b) => b.time.localeCompare(a.time));
   const groups = new Map();
   for (const t of list) {
@@ -497,9 +537,9 @@ function renderTxs() {
 }
 
 function exportCSV(list) {
-  const rows = [['Thời gian', 'Loại', 'Danh mục', 'Số tiền (VND)', 'Số lượng', 'Người nhập', 'Ghi chú', 'Nguồn']];
+  const rows = [['Thời gian', 'Loại', 'Danh mục', 'Số tiền (VND)', 'Số lượng', 'Người', 'Hình thức', 'Người nhận', 'Nhận bằng', 'Ghi chú', 'Nguồn']];
   for (const t of [...list].sort((a, b) => a.time.localeCompare(b.time)))
-    rows.push([fmtDate(t.time) + ' ' + fmtTime(t.time), TYPES[t.type].label, t.category || '', TYPES[t.type].sign * t.amount, t.qty || '', t.member || '', t.note || '', t.source || '']);
+    rows.push([fmtDate(t.time) + ' ' + fmtTime(t.time), TYPES[t.type].label, t.category || '', (TYPES[t.type].sign || 1) * t.amount, t.qty || '', t.member || '', METHOD[methodOf(t)].label, t.toMember || '', t.toMember ? METHOD[t.toMethod || 'bank'].label : '', t.note || '', t.source || '']);
   const csv = '﻿' + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
   download(`thu-chi-${S.month}.csv`, csv, 'text/csv');
 }
@@ -519,16 +559,19 @@ function renderAssets() {
   const goldPL = p.gold ? h.goldValue - g.cost : 0;
   const usdAvg = u.qty > 0 ? u.cost / u.qty : 0;
   const usdPL = p.usd ? h.usdValue - u.cost : 0;
-  const sum = Math.max(1, Math.max(0, h.cash) + Math.max(0, h.savings) + Math.max(0, h.goldValue) + Math.max(0, h.usdValue));
+  const sum = Math.max(1, Math.max(0, h.cashTotal) + Math.max(0, h.bankTotal) + Math.max(0, h.savings) + Math.max(0, h.goldValue) + Math.max(0, h.usdValue));
   const pc = (v) => Math.round(Math.max(0, v) / sum * 100) + '%';
   const st = S.data.family.settings;
   app.innerHTML = `${header('Tài sản', 'Tổng ' + fmt(h.total))}
     <div class="card">${allocationHTML(h)}</div>
     ${ratesHTML(p)}
-    <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s1)"></span><span class="grow">Tiền mặt & tài khoản</span><span class="val num">${fmtShort(h.cash)}</span></div>
-      <div class="kv"><span>Số dư</span><b class="num ${h.cash < 0 ? 'neg' : ''}">${fmt(h.cash)}</b></div><div class="kv"><span>Tỉ trọng</span><b>${pc(h.cash)}</b></div>
-      ${h.cash < 0 ? '<div class="small neg" style="margin-top:6px">Số dư âm — có thể bạn chưa nhập số dư đầu kỳ (Gia đình → Số dư ban đầu).</div>' : ''}</div>
-    <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s2)"></span><span class="grow">Tiết kiệm</span><span class="val num">${fmtShort(h.savings)}</span></div>
+    <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s1)"></span><span class="grow">Tiền mặt</span><span class="val num">${fmtShort(h.cashTotal)}</span></div>
+      <div class="kv"><span>Tỉ trọng</span><b>${pc(h.cashTotal)}</b></div>
+      <div class="asset-head" style="margin-top:12px"><span class="sw" style="background:var(--s2)"></span><span class="grow">Tài khoản ngân hàng</span><span class="val num">${fmtShort(h.bankTotal)}</span></div>
+      <div class="kv"><span>Tỉ trọng</span><b>${pc(h.bankTotal)}</b></div>
+      <div style="margin-top:8px">${walletsHTML(h)}</div>
+      ${Object.values(h.wallets).some((w) => w.cash < 0 || w.bank < 0) ? '<div class="small neg" style="margin-top:6px">Có ví bị âm — có thể chưa nhập số dư ban đầu của người đó.</div>' : ''}</div>
+    <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s3)"></span><span class="grow">Tiết kiệm</span><span class="val num">${fmtShort(h.savings)}</span></div>
       <div class="kv"><span>Tiền gốc đang gửi</span><b class="num">${fmt(h.savings)}</b></div><div class="kv"><span>Lãi đã nhận</span><b class="num pos">${fmt(h.interest)}</b></div><div class="kv"><span>Tỉ trọng</span><b>${pc(h.savings)}</b></div></div>
     <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s4)"></span><span class="grow">Vàng</span><span class="val num">${fmtShort(h.goldValue)}</span></div>
       <div class="kv"><span>Đang giữ</span><b class="num">${fmtN(g.qty, 3)} chỉ${g.qty >= 10 ? ` (${fmtN(g.qty / 10, 2)} lượng)` : ''}</b></div>
@@ -539,7 +582,7 @@ function renderAssets() {
       ${g.realized ? `<div class="kv"><span>Lãi/lỗ đã chốt khi bán</span><b class="num ${g.realized >= 0 ? 'pos' : 'neg'}">${fmtSigned(g.realized)}</b></div>` : ''}
       <div class="kv"><span>Loại vàng định giá</span><b><select id="goldType" class="input" style="padding:4px 8px;font-size:14px;width:auto">
         <option value="ring" ${st.goldType !== 'bar' ? 'selected' : ''}>Nhẫn 9999</option><option value="bar" ${st.goldType === 'bar' ? 'selected' : ''}>Miếng SJC</option></select></b></div></div>
-    <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s3)"></span><span class="grow">Ngoại tệ USD</span><span class="val num">${fmtShort(h.usdValue)}</span></div>
+    <div class="card"><div class="asset-head"><span class="sw" style="background:var(--s5)"></span><span class="grow">Ngoại tệ USD</span><span class="val num">${fmtShort(h.usdValue)}</span></div>
       <div class="kv"><span>Đang giữ</span><b class="num">${fmtN(u.qty, 2)} USD</b></div>
       <div class="kv"><span>Tỷ giá mua TB</span><b class="num">${fmtN(usdAvg)}</b></div>
       <div class="kv"><span>Giá trị quy đổi</span><b class="num">${fmt(h.usdValue)}</b></div>
@@ -599,7 +642,7 @@ async function renderSettings() {
     </div>
     <div class="card"><h2>Tùy chỉnh</h2>
       <div class="list-row" id="set-budget" style="cursor:pointer"><div class="grow"><b>Ngân sách chi tiêu mỗi tháng</b><span class="small muted">${f.settings.budget ? fmt(f.settings.budget) : 'Chưa đặt'}</span></div>›</div>
-      <div class="list-row" id="set-opening" style="cursor:pointer"><div class="grow"><b>Số dư ban đầu</b><span class="small muted">Tiền mặt, tiết kiệm, vàng, USD đang có trước khi dùng app</span></div>›</div>
+      <div class="list-row" id="set-opening" style="cursor:pointer"><div class="grow"><b>Số dư ban đầu</b><span class="small muted">Tiền mặt & tài khoản của từng người, tiết kiệm, vàng, USD</span></div>›</div>
       <div class="list-row" id="set-cats" style="cursor:pointer"><div class="grow"><b>Danh mục thu chi</b><span class="small muted">${f.settings.categories.expense.length} mục chi · ${f.settings.categories.income.length} mục thu</span></div>›</div>
       <div class="list-row" id="set-price" style="cursor:pointer"><div class="grow"><b>Giá vàng / tỷ giá nhập tay</b><span class="small muted">${f.settings.manualGold || f.settings.manualUsd ? 'Đang dùng giá nhập tay' : 'Đang lấy tự động'}</span></div>›</div>
     </div>
@@ -710,16 +753,24 @@ function moneyInput(el) {
 /* ---- thêm / sửa giao dịch ---- */
 function openTxSheet(tx, preset = {}) {
   const editing = !!tx;
-  const t = tx ? { ...tx } : { type: preset.type || 'expense', amount: preset.amount || 0, time: preset.time || new Date().toISOString(), category: '', note: preset.note || '', member: S.data.me.member };
+  const t = tx ? { ...tx, method: methodOf(tx) } : { type: preset.type || 'expense', amount: preset.amount || 0, time: preset.time || new Date().toISOString(), category: '', note: preset.note || '', member: S.data.me.member, method: preset.method || 'cash' };
   const cats = S.data.family.settings.categories;
   const p = prices();
-  const members = [...new Set([...S.data.members, t.member].filter(Boolean))];
+  const members = [...new Set([...S.data.members, t.member, t.toMember].filter(Boolean))];
+  const memberOpts = (sel) => members.map((m) => `<option ${m === sel ? 'selected' : ''}>${esc(m)}</option>`).join('') + '<option value="__new">+ Người khác…</option>';
+  const mseg = (attr, cur) => `<div class="mseg">${Object.entries(METHOD).map(([k, v]) => `<button type="button" ${attr}="${k}" class="${cur === k ? 'on' : ''}">${v.e} ${v.label}</button>`).join('')}</div>`;
 
   const draw = () => {
     const isQty = ['gold_buy', 'gold_sell', 'usd_buy', 'usd_sell'].includes(t.type);
     const isGold = t.type.startsWith('gold');
     const catList = t.type === 'income' ? cats.income : t.type === 'expense' ? cats.expense : null;
     const unitPrice = t.qty && t.amount ? Math.round(t.amount / t.qty) : 0;
+    const isTr = t.type === 'transfer';
+    if (isTr) {
+      if (!t.toMember || (t.toMember === t.member && t.toMethod === t.method)) t.toMember = members.find((m) => m !== t.member) || t.member;
+      if (!t.toMethod) t.toMethod = 'bank';
+    }
+    const methodLabel = { income: 'Nhận bằng', expense: 'Trả bằng', gold_buy: 'Trả bằng', usd_buy: 'Trả bằng', save: 'Lấy tiền từ', gold_sell: 'Nhận tiền bằng', usd_sell: 'Nhận tiền bằng', withdraw: 'Nhận về' }[t.type] || 'Hình thức';
     openSheet(`<h3>${editing ? 'Sửa giao dịch' : 'Thêm giao dịch'}<button data-close>✕</button></h3>
       ${t.raw ? `<div class="raw">📩 ${esc(t.raw)}</div>` : ''}
       <div class="types">${Object.entries(TYPES).map(([k, v]) => `<button data-type="${k}" class="${t.type === k ? 'on' : ''}"><span class="e">${v.e}</span>${v.label}</button>`).join('')}</div>
@@ -731,10 +782,16 @@ function openTxSheet(tx, preset = {}) {
         <input class="input amount-in num" id="f-amount" inputmode="numeric" value="${t.amount ? nf.format(t.amount) : ''}" placeholder="0" ${isQty ? '' : 'autofocus'}>
         ${isQty ? '' : `<div class="quick"><button data-q="000">,000</button><button data-add="50000">+50k</button><button data-add="100000">+100k</button><button data-add="500000">+500k</button><button data-add="1000000">+1tr</button><button data-q="C">Xóa</button></div>`}</div>
       ${t.type === 'withdraw' ? `<div class="field"><label>Trong đó tiền gốc (để trống nếu không có lãi)</label><input class="input" id="f-principal" inputmode="numeric" value="${t.principal && t.principal !== t.amount ? nf.format(t.principal) : ''}"></div>` : ''}
+      ${isTr ? `<div class="transfer-box">
+          <label>Người chuyển</label><select class="input" id="f-member" style="font-size:15px;margin-bottom:6px">${memberOpts(t.member)}</select>${mseg('data-mfrom', t.method)}
+          <div class="arrow">⬇︎ chuyển cho</div>
+          <label>Người nhận</label><select class="input" id="f-to" style="font-size:15px;margin-bottom:6px">${memberOpts(t.toMember)}</select>${mseg('data-mto', t.toMethod)}
+          <div class="small muted" style="margin-top:8px">Người chuyển bị trừ, người nhận được cộng đúng số tiền. Không tính là thu/chi của gia đình. Rút tiền ATM / nộp tiền vào TK: chọn cùng 1 người, khác hình thức.</div>
+        </div>` : `<div class="field"><label>${methodLabel}</label>${mseg('data-method', t.method)}</div>`}
       ${catList ? `<div class="field"><label>Danh mục</label><div class="cats">${catList.map((c) => `<button data-cat="${esc(c)}" class="${t.category === c ? 'on' : ''}">${CAT_ICON[c] || ''} ${esc(c)}</button>`).join('')}</div></div>` : ''}
-      <div class="row2">
+      <div class="${isTr ? '' : 'row2'}">
         <div class="field"><label>Thời gian</label><input class="input" type="datetime-local" id="f-time" value="${toLocalInput(t.time)}" style="font-size:14px"></div>
-        <div class="field"><label>Người</label><select class="input" id="f-member" style="font-size:14px">${members.map((m) => `<option ${m === t.member ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></div>
+        ${isTr ? '' : `<div class="field"><label>Của ai</label><select class="input" id="f-member" style="font-size:14px">${memberOpts(t.member)}</select></div>`}
       </div>
       <div class="field"><label>Ghi chú</label><input class="input" id="f-note" value="${esc(t.note)}" placeholder="VD: đi chợ Bến Thành"></div>
       <button class="btn" id="f-save">${editing ? (t.pending ? '✓ Xác nhận' : 'Lưu thay đổi') : 'Lưu'}</button>
@@ -744,15 +801,30 @@ function openTxSheet(tx, preset = {}) {
     const sync = () => {
       t.amount = parseMoney($('#f-amount').value);
       t.note = $('#f-note').value; t.member = $('#f-member').value;
+      if ($('#f-to')) t.toMember = $('#f-to').value;
       const tv = $('#f-time').value; if (tv) t.time = new Date(tv).toISOString();
       if ($('#f-qty')) t.qty = parseQty($('#f-qty').value);
       if ($('#f-principal')) t.principal = parseMoney($('#f-principal').value) || undefined;
     };
     moneyInput($('#f-amount'));
+    const pick = (attr, key) => $$(`[${attr}]`).forEach((b) => b.onclick = () => {
+      t[key] = b.getAttribute(attr);
+      $$(`[${attr}]`).forEach((x) => x.classList.toggle('on', x === b));
+    });
+    pick('data-method', 'method'); pick('data-mfrom', 'method'); pick('data-mto', 'toMethod');
+    $$('#f-member, #f-to').forEach((sel) => sel.onchange = () => {
+      if (sel.value !== '__new') return;
+      const name = (prompt('Tên người (VD: Bà nội, Con gái):') || '').trim().slice(0, 30);
+      if (name && !members.includes(name)) members.push(name);
+      sync();
+      if (sel.id === 'f-member') t.member = name || S.data.me.member; else t.toMember = name || '';
+      draw();
+    });
     if ($('#f-principal')) moneyInput($('#f-principal'));
     $$('[data-type]').forEach((b) => b.onclick = () => {
       sync();
       const prev = t.type; t.type = b.dataset.type;
+      if (t.type === 'transfer' && prev !== 'transfer' && !t.raw) { t.method = 'bank'; t.toMethod = 'bank'; }
       if ((prev === 'income') !== (t.type === 'income') || !['income', 'expense'].includes(t.type)) t.category = '';
       if (['gold_buy', 'gold_sell', 'usd_buy', 'usd_sell'].includes(t.type) && prev !== t.type) {
         if (prev.slice(0, 3) !== t.type.slice(0, 3)) t.qty = 0;
@@ -784,13 +856,18 @@ function openTxSheet(tx, preset = {}) {
       if (!(t.amount > 0)) return toast('Nhập số tiền');
       if (['gold_buy', 'gold_sell', 'usd_buy', 'usd_sell'].includes(t.type) && !(t.qty > 0)) return toast('Nhập số lượng');
       if ((t.type === 'expense' || t.type === 'income') && !t.category) return toast('Chọn danh mục');
-      const body = { type: t.type, amount: t.amount, qty: t.qty, principal: t.principal, time: t.time, category: t.category, note: t.note, member: t.member, source: t._src };
+      if (t.type === 'transfer' && (!t.toMember || t.toMember === '__new')) return toast('Chọn người nhận');
+      if (t.type === 'transfer' && t.toMember === t.member && t.toMethod === t.method) return toast('Người chuyển và nhận trùng nhau');
+      const body = { type: t.type, method: t.method, toMember: t.toMember, toMethod: t.toMethod, amount: t.amount, qty: t.qty, principal: t.principal, time: t.time, category: t.category, note: t.note, member: t.member, source: t._src };
       const btn = $('#f-save'); btn.disabled = true;
       try {
+        let r = {};
         if (editing) await api('/api/txs/' + tx.id, { method: 'PUT', body: { ...body, pending: false } });
-        else await api('/api/txs', { method: 'POST', body });
+        else r = await api('/api/txs', { method: 'POST', body });
         closeSheet(); await loadState(true); render();
-        toast(editing ? 'Đã lưu' : `Đã ghi ${TYPES[t.type].label.toLowerCase()} ${fmt(t.amount)}`);
+        toast(editing ? 'Đã lưu' : t.type === 'transfer'
+          ? `${t.member} −${fmtShort(t.amount)} · ${t.toMember} +${fmtShort(t.amount)}${r.merged ? ' (đã khớp ' + r.merged + ' tin ngân hàng)' : ''}`
+          : `Đã ghi ${TYPES[t.type].label.toLowerCase()} ${fmt(t.amount)}`, 3500);
       } catch (e) { toast(e.message); btn.disabled = false; }
     };
     if ($('#f-del')) $('#f-del').onclick = async () => {
@@ -798,7 +875,7 @@ function openTxSheet(tx, preset = {}) {
       try { await api('/api/txs/' + tx.id, { method: 'DELETE' }); closeSheet(); await loadState(true); render(); toast('Đã xóa'); } catch (e) { toast(e.message); }
     };
     if ($('#f-paste')) $('#f-paste').onclick = () => openPasteSheet((r) => {
-      Object.assign(t, { type: r.type, amount: r.amount, time: r.time, note: [r.bank, r.note].filter(Boolean).join(' · '), _src: 'paste' });
+      Object.assign(t, { type: r.type, method: 'bank', amount: r.amount, time: r.time, note: [r.bank, r.note].filter(Boolean).join(' · '), _src: 'paste' });
       draw();
     });
   };
@@ -863,20 +940,38 @@ function openPriceSheet(focus) {
 function openOpeningSheet() {
   const o = S.data.family.settings.opening || {};
   const m = (v) => (v ? nf.format(v) : '');
-  openSheet(`<h3>Số dư ban đầu<button data-close>✕</button></h3>
-    <p class="small muted" style="margin-top:0">Tài sản gia đình đang có <b>trước khi</b> bắt đầu ghi chép. Các giao dịch sau đó sẽ cộng/trừ vào đây.</p>
-    <div class="field"><label>Tiền mặt + tài khoản ngân hàng</label><input class="input" id="o-cash" inputmode="numeric" value="${m(o.cash)}"></div>
-    <div class="field"><label>Tiền gửi tiết kiệm (gốc)</label><input class="input" id="o-sav" inputmode="numeric" value="${m(o.savings)}"></div>
+  const wallets = { ...(o.wallets || {}) };
+  if (o.cash && !Object.keys(wallets).length) wallets[S.data.me.member] = { cash: o.cash, bank: 0 };
+  const people = [...new Set([...S.data.members, ...Object.keys(wallets)])];
+  const draw = () => {
+    openSheet(`<h3>Số dư ban đầu<button data-close>✕</button></h3>
+    <p class="small muted" style="margin-top:0">Tiền mỗi người đang có <b>trước khi</b> bắt đầu ghi chép. Các giao dịch sau đó sẽ cộng/trừ vào đây.</p>
+    ${people.map((p, i) => `<div class="transfer-box"><b>${esc(p)}</b>
+      <div class="row2" style="margin-top:8px"><div><label>💵 Tiền mặt</label><input class="input" data-w="${i}" data-k="cash" inputmode="numeric" value="${m(wallets[p] && wallets[p].cash)}"></div>
+      <div><label>🏦 Tài khoản NH</label><input class="input" data-w="${i}" data-k="bank" inputmode="numeric" value="${m(wallets[p] && wallets[p].bank)}"></div></div></div>`).join('')}
+    <button class="btn ghost sm" id="o-add" style="margin-bottom:14px">+ Thêm người</button>
+    <div class="field"><label>Tiền gửi tiết kiệm (gốc, cả nhà)</label><input class="input" id="o-sav" inputmode="numeric" value="${m(o.savings)}"></div>
     <div class="row2"><div class="field"><label>Vàng đang có (chỉ)</label><input class="input" id="o-gq" inputmode="decimal" value="${o.goldQty ? String(o.goldQty).replace('.', ',') : ''}"></div>
       <div class="field"><label>Tổng tiền đã mua số vàng đó</label><input class="input" id="o-gc" inputmode="numeric" value="${m(o.goldCost)}"></div></div>
     <div class="row2"><div class="field"><label>USD đang có</label><input class="input" id="o-uq" inputmode="decimal" value="${o.usdQty ? String(o.usdQty).replace('.', ',') : ''}"></div>
       <div class="field"><label>Tổng tiền đã đổi số USD đó</label><input class="input" id="o-uc" inputmode="numeric" value="${m(o.usdCost)}"></div></div>
     <button class="btn" id="o-save">Lưu</button>`);
-  ['o-cash', 'o-sav', 'o-gc', 'o-uc'].forEach((i) => moneyInput($('#' + i)));
-  $('#o-save').onclick = () => {
-    closeSheet();
-    saveSettings({ opening: { cash: parseMoney($('#o-cash').value), savings: parseMoney($('#o-sav').value), goldQty: parseQty($('#o-gq').value), goldCost: parseMoney($('#o-gc').value), usdQty: parseQty($('#o-uq').value), usdCost: parseMoney($('#o-uc').value) } }, 'Đã lưu số dư ban đầu');
+    $$('[data-w]').forEach((el) => { moneyInput(el); el.addEventListener('money', () => {
+      const p = people[+el.dataset.w]; wallets[p] = { cash: 0, bank: 0, ...wallets[p], [el.dataset.k]: parseMoney(el.value) };
+    }); });
+    ['o-sav', 'o-gc', 'o-uc'].forEach((i) => moneyInput($('#' + i)));
+    $('#o-add').onclick = () => {
+      const name = (prompt('Tên người (VD: Bà nội):') || '').trim().slice(0, 30);
+      if (name && !people.includes(name)) { people.push(name); draw(); }
+    };
+    $('#o-save').onclick = () => {
+      const w = {};
+      for (const p of people) w[p] = { cash: (wallets[p] && wallets[p].cash) || 0, bank: (wallets[p] && wallets[p].bank) || 0 };
+      closeSheet();
+      saveSettings({ opening: { wallets: w, savings: parseMoney($('#o-sav').value), goldQty: parseQty($('#o-gq').value), goldCost: parseMoney($('#o-gc').value), usdQty: parseQty($('#o-uq').value), usdCost: parseMoney($('#o-uc').value) } }, 'Đã lưu số dư ban đầu');
+    };
   };
+  draw();
 }
 
 function openBudgetSheet() {

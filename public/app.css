@@ -14,9 +14,10 @@
   --warn-bg: #fff4d6;
   --warn-ink: #6b4b00;
   --s1: #257de0; /* tiền mặt */
-  --s2: #f47230; /* tiết kiệm */
-  --s3: #00b894; /* USD */
+  --s2: #f47230; /* tài khoản */
+  --s3: #00b894; /* tiết kiệm */
   --s4: #f2a600; /* vàng */
+  --s5: #ee7fac; /* USD */
   --bar: #257de0;
   --income: #00b894;
   --expense: #f47230;
@@ -41,7 +42,7 @@
     --bad: #ff6b6b;
     --warn-bg: #3a2d05;
     --warn-ink: #ffd86b;
-    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b;
     --bar: #338ced; --income: #00a888; --expense: #e76624;
     --shadow: none;
   }
@@ -242,3 +243,14 @@ details.help li { margin-bottom: 4px; }
 .asset-head .sw { width: 12px; height: 12px; border-radius: 4px; }
 .asset-head .grow { flex: 1; font-weight: 650; }
 .asset-head .val { font-weight: 750; font-size: 17px; }
+
+/* hình thức tiền mặt / chuyển khoản */
+.mseg { display: grid; grid-template-columns: 1fr 1fr; background: var(--bg); padding: 3px; border-radius: 12px; gap: 3px; }
+.mseg button { border: 0; background: none; padding: 9px 4px; border-radius: 9px; font-size: 14px; cursor: pointer; color: var(--ink-2); }
+.mseg button.on { background: var(--card); color: var(--ink); font-weight: 650; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.transfer-box { background: var(--bg); border-radius: 14px; padding: 12px; margin-bottom: 14px; }
+.transfer-box .arrow { text-align: center; font-size: 18px; color: var(--ink-2); margin: 4px 0; }
+.transfer-box .mseg { background: var(--card); }
+.transfer-box .mseg button.on { background: var(--accent-soft); color: var(--accent); }
+.transfer-box select.input { background: var(--card); }
+.transfer-box label { display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }

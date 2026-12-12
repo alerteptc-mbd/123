@@ -5,6 +5,9 @@ Webapp quản lý thu chi cho cả nhà, giao diện tối ưu cho điện tho�
 ## Tính năng
 
 - **Tổng quan (dashboard)**: tổng tài sản, tỉ lệ tài sản (tiền mặt/TK, tiết kiệm, USD, vàng), giá **vàng nhẫn 9999** / vàng miếng SJC, **tỷ giá USD**, thu – chi – còn lại trong tháng, ngân sách tháng, **tiêu dùng cho việc gì là chính** (theo danh mục, có %), ai chi nhiều, biểu đồ thu chi 6 tháng.
+- **Tiền của từng người, tách tiền mặt / tài khoản**: mỗi giao dịch chọn *Tiền mặt* hoặc *Chuyển khoản*; app tính số dư riêng của từng người (VD: Chồng: TM 2tr, TK 17tr; Vợ: TM 2,7tr, TK 6,5tr) và tổng cả nhà.
+- **Chuyển tiền nội bộ**: chồng ghi "chuyển cho vợ 2tr" → chồng bị trừ, vợ được cộng đúng 2tr, không tính là thu/chi của gia đình. Chọn hình thức từng phía (VD: TK chồng → tiền mặt vợ). Cùng 1 người khác hình thức = rút tiền ATM / nộp tiền vào TK.
+  - Tự khớp với tin ngân hàng: tin −2tr của chồng / +2tr của vợ (trong 3 ngày, cùng số tiền) sẽ được gắn vào giao dịch chuyển, **không bị ghi trùng** thành thu/chi. Nếu tin về trước thì khi ghi chuyển tiền app tự gộp tin đang chờ duyệt; hoặc mở tin chờ duyệt và đổi loại thành "Chuyển tiền".
 - **Nhập giao dịch mọi lúc** từ mọi máy trong nhà: tiền vào, tiền ra, mua/bán vàng (theo chỉ, tự gợi ý giá), mua/bán USD, gửi/rút tiết kiệm. Mỗi giao dịch có **thời gian** (ngày giờ), người nhập, ghi chú.
 - **Thông báo ngân hàng**:
   - *Tự động*: mỗi thiết bị có 1 địa chỉ webhook riêng. Dùng app chuyển tiếp (Android: MacroDroid/SMS Forwarder; iPhone: Phím tắt với SMS) để gửi nội dung tin nhắn biến động số dư → app tự đọc số tiền, thu/chi, thời gian, nội dung → vào mục **Chờ duyệt** để chọn danh mục.

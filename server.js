@@ -16,9 +16,21 @@ const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'db.json
 const PUBLIC = path.join(__dirname, 'public');
 const store = new Store(DATA_FILE);
 
+// nâng cấp dữ liệu cũ: số dư tiền mặt chung -> ví của quản trị viên; giao dịch chưa có hình thức
+for (const f of Object.values(store.data.families)) {
+  const o = f.settings.opening || (f.settings.opening = {});
+  if (!o.wallets) {
+    const owner = (f.devices.find((d) => d.owner) || f.devices[0] || {}).member || 'Chung';
+    o.wallets = o.cash ? { [owner]: { cash: o.cash, bank: 0 } } : {};
+    delete o.cash;
+  }
+  for (const t of f.txs) if (!t.method) t.method = t.source === 'bank' ? 'bank' : 'cash';
+}
+
 /* ------------------------------------------------------------------ helpers */
 
-const TX_TYPES = ['income', 'expense', 'gold_buy', 'gold_sell', 'usd_buy', 'usd_sell', 'save', 'withdraw'];
+const TX_TYPES = ['income', 'expense', 'transfer', 'gold_buy', 'gold_sell', 'usd_buy', 'usd_sell', 'save', 'withdraw'];
+const METHODS = ['cash', 'bank']; // tiền mặt | chuyển khoản / tài khoản
 const QTY_TYPES = ['gold_buy', 'gold_sell', 'usd_buy', 'usd_sell'];
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -134,7 +146,12 @@ function familyState(f, me) {
     rev: f.rev || 0,
     family: { id: f.id, name: f.name, code: f.code, createdAt: f.createdAt, settings: f.settings },
     me: { ...publicDevice(me, me), hookToken: me.hookToken },
-    members: [...new Set(f.devices.filter((d) => d.approved !== false).map((d) => d.member))],
+    members: [...new Set([
+      ...f.devices.filter((d) => d.approved !== false).map((d) => d.member),
+      ...Object.keys((f.settings.opening && f.settings.opening.wallets) || {}),
+      ...(f.settings.extraMembers || []),
+      ...f.txs.flatMap((t) => [t.member, t.toMember]),
+    ].filter(Boolean))],
     txs: f.txs,
     unparsed: f.unparsed || [],
   };
@@ -158,6 +175,9 @@ function validateTx(b, existing = {}) {
   } else {
     delete t.qty;
   }
+  const method = b.method ?? existing.method ?? 'cash';
+  if (!METHODS.includes(method)) throw new HttpError(400, 'Hình thức không hợp lệ');
+  t.method = method;
   const time = new Date(b.time ?? existing.time ?? Date.now());
   if (isNaN(time)) throw new HttpError(400, 'Thời gian không hợp lệ');
   t.time = time.toISOString();
@@ -165,7 +185,51 @@ function validateTx(b, existing = {}) {
   t.note = str(b.note ?? existing.note, 300);
   if (b.member != null) t.member = str(b.member, 30);
   if (b.pending != null) t.pending = !!b.pending;
+  if (type === 'transfer') {
+    t.toMember = str(b.toMember ?? existing.toMember, 30);
+    t.toMethod = b.toMethod ?? existing.toMethod ?? 'bank';
+    if (!t.toMember) throw new HttpError(400, 'Chọn người nhận');
+    if (!METHODS.includes(t.toMethod)) throw new HttpError(400, 'Hình thức nhận không hợp lệ');
+    if (t.member && t.toMember === t.member && t.toMethod === t.method)
+      throw new HttpError(400, 'Người chuyển và người nhận trùng nhau');
+    t.category = '';
+  } else {
+    delete t.toMember;
+    delete t.toMethod;
+  }
   return t;
+}
+
+/* -------- khớp chuyển tiền nội bộ với thông báo ngân hàng --------
+ * Chồng ghi "chuyển cho vợ 2tr (chuyển khoản)": nếu tin báo -2tr của chồng
+ * hoặc +2tr của vợ về sau (hay đã về trước, đang chờ duyệt) thì coi là
+ * cùng một giao dịch, không ghi thêm thu/chi.
+ */
+const MATCH_WINDOW = 3 * 86400e3;
+const near = (a, b) => Math.abs(new Date(a) - new Date(b)) <= MATCH_WINDOW;
+
+function absorbPendingForTransfer(f, tr) {
+  let n = 0;
+  const take = (pred, flag) => {
+    if (tr[flag]) return;
+    const i = f.txs.findIndex((x) => x.pending && x.source === 'bank' && x.amount === tr.amount && near(x.time, tr.time) && pred(x));
+    if (i < 0) return;
+    tr[flag] = f.txs[i].raw || true;
+    f.txs.splice(i, 1);
+    n++;
+  };
+  if (tr.method === 'bank') take((x) => x.type === 'expense' && x.member === tr.member, 'bankOut');
+  if (tr.toMethod === 'bank') take((x) => x.type === 'income' && x.member === tr.toMember, 'bankIn');
+  return n;
+}
+
+function matchTransferForBank(f, member, r, raw) {
+  const flag = r.type === 'income' ? 'bankIn' : 'bankOut';
+  const tr = f.txs.find((x) => x.type === 'transfer' && !x[flag] && x.amount === r.amount && near(x.time, r.time) &&
+    (r.type === 'income' ? x.toMember === member && x.toMethod === 'bank' : x.member === member && x.method === 'bank'));
+  if (!tr) return null;
+  tr[flag] = raw;
+  return tr;
 }
 
 /* ------------------------------------------------------------------ auth */
@@ -217,7 +281,7 @@ route('POST', '/api/family', async (req) => {
       goldType: 'ring',
       manualGold: null,
       manualUsd: null,
-      opening: { cash: 0, savings: 0, goldQty: 0, goldCost: 0, usdQty: 0, usdCost: 0 },
+      opening: { wallets: {}, savings: 0, goldQty: 0, goldCost: 0, usdQty: 0, usdCost: 0 },
       categories: DEFAULT_CATEGORIES,
       budget: 0,
     },
@@ -270,8 +334,9 @@ route('POST', '/api/txs', async (req) => {
   t.createdAt = now();
   t.updatedAt = t.createdAt;
   f.txs.push(t);
+  const merged = t.type === 'transfer' ? absorbPendingForTransfer(f, t) : 0;
   bump(f);
-  return { tx: t, rev: f.rev };
+  return { tx: t, rev: f.rev, merged };
 });
 
 route('PUT', '/api/txs/:id', async (req, p) => {
@@ -283,8 +348,15 @@ route('PUT', '/api/txs/:id', async (req, p) => {
   if (b.pending == null) t.pending = false;
   t.updatedAt = now();
   t.updatedBy = d.member;
+  const before = f.txs[i];
   f.txs[i] = t;
+  // tin ngân hàng được đổi thành "chuyển tiền": đánh dấu phía đã có tin, khớp phía còn lại
+  if (t.type === 'transfer' && before.type !== 'transfer' && before.source === 'bank') {
+    t[before.type === 'income' ? 'bankIn' : 'bankOut'] = before.raw || true;
+  }
+  const merged = t.type === 'transfer' ? absorbPendingForTransfer(f, t) : 0;
   bump(f);
+  return { tx: t, rev: f.rev, merged };
   return { tx: t, rev: f.rev };
 });
 
@@ -399,11 +471,21 @@ route('PUT', '/api/family/settings', async (req) => {
   if ('manualUsd' in b) s.manualUsd = price(b.manualUsd);
   if (b.opening) {
     const o = {};
-    for (const k of ['cash', 'savings', 'goldQty', 'goldCost', 'usdQty', 'usdCost']) {
+    for (const k of ['savings', 'goldQty', 'goldCost', 'usdQty', 'usdCost']) {
       const v = Number(b.opening[k]);
       o[k] = Number.isFinite(v) ? v : 0;
     }
+    o.wallets = {};
+    for (const [m, w] of Object.entries(b.opening.wallets || {}).slice(0, 30)) {
+      const name = str(m, 30);
+      if (!name) continue;
+      const cash = Math.round(Number(w && w.cash) || 0), bank = Math.round(Number(w && w.bank) || 0);
+      o.wallets[name] = { cash, bank };
+    }
     s.opening = o;
+  }
+  if (Array.isArray(b.extraMembers)) {
+    s.extraMembers = [...new Set(b.extraMembers.map((x) => str(x, 30)).filter(Boolean))].slice(0, 20);
   }
   if (b.budget != null) s.budget = Math.max(0, Math.round(Number(b.budget) || 0));
   if (b.categories) {
@@ -454,9 +536,15 @@ async function hookHandler(req, p, q) {
     bump(f);
     return { ok: false, message: 'Không đọc được số tiền, đã lưu vào mục chờ xử lý' };
   }
+  const tr = matchTransferForBank(f, d.member, r, text);
+  if (tr) {
+    bump(f);
+    return { ok: true, matchedTransfer: tr.id };
+  }
   const t = {
     id: id(8),
     type: r.type,
+    method: 'bank',
     amount: r.amount,
     time: r.time,
     category: '',
