@@ -156,6 +156,7 @@ function familyState(f, me) {
     ].filter(Boolean))],
     txs: f.txs,
     unparsed: f.unparsed || [],
+    rules: f.rules || [],
   };
 }
 
@@ -344,6 +345,7 @@ route('POST', '/api/join', async (req) => {
 
 route('GET', '/api/state', async (req, p, q) => {
   const { f, d } = auth(req);
+  if (runRules(f)) bump(f);
   if (q.get('rev') && Number(q.get('rev')) === (f.rev || 0)) return { changed: false, rev: f.rev };
   return familyState(f, d);
 });
@@ -412,6 +414,105 @@ route('POST', '/api/parse', async (req) => {
   const r = parseBankMessage(b.text);
   if (!r) throw new HttpError(422, 'Không đọc được số tiền trong tin nhắn này');
   return r;
+});
+
+/* ---- giao dịch định kỳ hàng tháng ----
+ * VD: ngày 10 hàng tháng Bố chuyển 1tr (TK) cho Con. Server tự ghi giao dịch khi đến ngày
+ * (kiểm tra mỗi giờ và mỗi lần có người mở app; nếu server ngủ sẽ ghi bù các tháng bị lỡ).
+ */
+const RULE_TYPES = ['income', 'expense', 'transfer', 'save'];
+const VN_OFFSET = 7 * 3600e3;
+const vnMonth = (date = new Date()) => new Date(date.getTime() + VN_OFFSET).toISOString().slice(0, 7);
+const nextMonth = (m) => {
+  const [y, mo] = m.split('-').map(Number);
+  return mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
+};
+function dueDate(month, day) {
+  const [y, mo] = month.split('-').map(Number);
+  const last = new Date(Date.UTC(y, mo, 0)).getUTCDate(); // ngày 31 -> ngày cuối tháng
+  const dd = String(Math.min(day, last)).padStart(2, '0');
+  return new Date(`${month}-${dd}T08:00:00+07:00`);
+}
+
+function validateRule(b, existing = {}) {
+  const tpl = validateTx({ ...existing, ...b, time: new Date().toISOString() });
+  if (!RULE_TYPES.includes(tpl.type)) throw new HttpError(400, 'Định kỳ chỉ hỗ trợ: tiền vào, tiền ra, chuyển tiền, gửi tiết kiệm');
+  const r = { ...existing };
+  for (const k of ['type', 'amount', 'method', 'toMember', 'toMethod', 'category', 'note', 'member']) {
+    if (tpl[k] !== undefined) r[k] = tpl[k]; else delete r[k];
+  }
+  const v = (k) => (k in b ? b[k] : existing[k]);
+  r.name = str(v('name'), 60);
+  const day = Math.round(Number(v('day')));
+  if (!(day >= 1 && day <= 31)) throw new HttpError(400, 'Ngày trong tháng phải từ 1 đến 31');
+  r.day = day;
+  const mm = (x) => (/^\d{4}-\d{2}$/.test(String(x || '')) ? String(x) : null);
+  r.startMonth = mm(v('startMonth')) || vnMonth();
+  r.endMonth = mm(v('endMonth'));
+  if (r.endMonth && r.endMonth < r.startMonth) throw new HttpError(400, 'Tháng kết thúc phải sau tháng bắt đầu');
+  r.confirm = !!v('confirm');
+  r.active = v('active') == null ? true : !!v('active');
+  // đổi tháng bắt đầu -> tính lại tháng chạy tiếp theo
+  if (!existing.nextMonth || ('startMonth' in b && b.startMonth !== existing.startMonth)) r.nextMonth = r.startMonth;
+  return r;
+}
+
+/** tạo các giao dịch đã đến hạn; trả về số giao dịch được tạo */
+function runRules(f, nowDate = new Date()) {
+  let n = 0;
+  for (const r of f.rules || []) {
+    if (!r.active) continue;
+    for (let guard = 0; guard < 36; guard++) {
+      const m = r.nextMonth || r.startMonth;
+      if (r.endMonth && m > r.endMonth) break;
+      const due = dueDate(m, r.day);
+      if (due > nowDate) break;
+      const t = {
+        id: id(8), type: r.type, amount: r.amount, method: r.method, member: r.member,
+        category: r.category || '', note: [r.name, r.note].filter(Boolean).join(' · '),
+        time: due.toISOString(), source: 'auto', ruleId: r.id, pending: !!r.confirm,
+        createdAt: now(), updatedAt: now(),
+      };
+      if (r.type === 'transfer') Object.assign(t, { toMember: r.toMember, toMethod: r.toMethod });
+      f.txs.push(t);
+      if (t.type === 'transfer') absorbPendingForTransfer(f, t);
+      r.nextMonth = nextMonth(m);
+      r.lastRun = m;
+      n++;
+    }
+  }
+  return n;
+}
+
+route('POST', '/api/rules', async (req) => {
+  const { f, d } = auth(req);
+  const b = await readJSON(req);
+  const r = validateRule({ member: d.member, ...b });
+  r.id = id(8);
+  r.createdBy = d.member;
+  r.createdAt = now();
+  (f.rules || (f.rules = [])).push(r);
+  const created = runRules(f);
+  bump(f);
+  return { rule: r, created };
+});
+
+route('PUT', '/api/rules/:id', async (req, p) => {
+  const { f } = auth(req);
+  const b = await readJSON(req);
+  const i = (f.rules || []).findIndex((x) => x.id === p.id);
+  if (i < 0) throw new HttpError(404, 'Không tìm thấy định kỳ');
+  f.rules[i] = validateRule(b, f.rules[i]);
+  const created = runRules(f);
+  bump(f);
+  return { rule: f.rules[i], created };
+});
+
+route('DELETE', '/api/rules/:id', async (req, p) => {
+  const { f } = auth(req);
+  f.rules = (f.rules || []).filter((x) => x.id !== p.id);
+  bump(f);
+  return { ok: true };
 });
 
 route('DELETE', '/api/unparsed/:id', async (req, p) => {
@@ -687,6 +788,13 @@ async function start() {
   server.listen(PORT, () => console.log(`Sổ Thu Chi Gia Đình chạy tại cổng ${PORT} (lưu trữ: ${store.kind})`));
   getRates().catch(() => {});
 
+  // chạy giao dịch định kỳ mỗi giờ
+  const tick = () => {
+    for (const f of Object.values(store.data.families)) if (runRules(f)) bump(f);
+  };
+  tick();
+  setInterval(tick, 3600e3).unref();
+
   if (!process.env.DATABASE_URL && process.env.RENDER)
     console.warn('CẢNH BÁO: chưa đặt DATABASE_URL – dữ liệu sẽ MẤT khi Render khởi động lại!');
 
@@ -705,4 +813,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, store, start };
+module.exports = { server, store, start, runRules, dueDate };
