@@ -1,0 +1,563 @@
+'use strict';
+/**
+ * Sổ Thu Chi Gia Đình – server (Node.js >= 18, không cần thư viện ngoài)
+ *   PORT=3000 DATA_FILE=./data/db.json node server.js
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Store } = require('./lib/store');
+const { getRates } = require('./lib/rates');
+const { parseBankMessage } = require('./lib/bankparse');
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'db.json');
+const PUBLIC = path.join(__dirname, 'public');
+const store = new Store(DATA_FILE);
+
+/* ------------------------------------------------------------------ helpers */
+
+const TX_TYPES = ['income', 'expense', 'gold_buy', 'gold_sell', 'usd_buy', 'usd_sell', 'save', 'withdraw'];
+const QTY_TYPES = ['gold_buy', 'gold_sell', 'usd_buy', 'usd_sell'];
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const DEFAULT_CATEGORIES = {
+  expense: ['Ăn uống', 'Đi chợ', 'Nhà cửa & điện nước', 'Đi lại & xăng xe', 'Mua sắm', 'Con cái & học hành',
+    'Sức khỏe', 'Hiếu hỉ & biếu tặng', 'Giải trí & du lịch', 'Điện thoại & Internet', 'Trả nợ', 'Khác'],
+  income: ['Lương', 'Thưởng', 'Kinh doanh', 'Lãi tiết kiệm', 'Được cho/tặng', 'Thu nợ', 'Khác'],
+};
+
+const id = (n = 9) => crypto.randomBytes(n).toString('base64url');
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const now = () => new Date().toISOString();
+const genCode = () => {
+  let c = '';
+  const bytes = crypto.randomBytes(8);
+  for (const b of bytes) c += CODE_ALPHABET[b % CODE_ALPHABET.length];
+  return c;
+};
+const normCode = (c) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const str = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
+
+class HttpError extends Error {
+  constructor(status, message, extra) {
+    super(message);
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+function send(res, status, body, headers = {}) {
+  const json = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  res.end(json);
+}
+
+function readBody(req, limit = 1e6) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new HttpError(413, 'Dữ liệu quá lớn'));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function readJSON(req) {
+  const raw = await readBody(req);
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, 'JSON không hợp lệ');
+  }
+}
+
+// giới hạn số lần nhập mã sai theo IP
+const attempts = new Map();
+function rateLimit(ip, max = 10, windowMs = 10 * 60 * 1000) {
+  const t = Date.now();
+  const a = attempts.get(ip);
+  if (!a || a.reset < t) {
+    attempts.set(ip, { count: 1, reset: t + windowMs });
+    return;
+  }
+  a.count++;
+  if (a.count > max) throw new HttpError(429, 'Thử quá nhiều lần, vui lòng đợi ít phút');
+}
+
+const clientIp = (req) => (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+
+/* ------------------------------------------------------------------ model */
+
+function bump(f) {
+  f.rev = (f.rev || 0) + 1;
+  f.updatedAt = now();
+  store.save();
+}
+
+function newDevice(body, { owner = false, approved = true, ua = '' } = {}) {
+  const token = id(32);
+  return {
+    token,
+    device: {
+      id: id(6),
+      name: str(body.deviceName, 40) || 'Thiết bị',
+      member: str(body.member, 30) || 'Thành viên',
+      tokenHash: sha(token),
+      hookToken: id(18),
+      owner,
+      approved,
+      ua: str(ua, 160),
+      createdAt: now(),
+      lastSeen: now(),
+    },
+  };
+}
+
+function publicDevice(d, me) {
+  return {
+    id: d.id, name: d.name, member: d.member, owner: !!d.owner, approved: d.approved !== false,
+    ua: d.ua, createdAt: d.createdAt, lastSeen: d.lastSeen, isMe: d.id === me.id,
+  };
+}
+
+function familyState(f, me) {
+  return {
+    rev: f.rev || 0,
+    family: { id: f.id, name: f.name, code: f.code, createdAt: f.createdAt, settings: f.settings },
+    me: { ...publicDevice(me, me), hookToken: me.hookToken },
+    members: [...new Set(f.devices.filter((d) => d.approved !== false).map((d) => d.member))],
+    txs: f.txs,
+    unparsed: f.unparsed || [],
+  };
+}
+
+function validateTx(b, existing = {}) {
+  const t = { ...existing };
+  const type = b.type ?? existing.type;
+  if (!TX_TYPES.includes(type)) throw new HttpError(400, 'Loại giao dịch không hợp lệ');
+  t.type = type;
+  const amount = Math.round(Number(b.amount ?? existing.amount));
+  if (!(amount > 0 && amount < 1e14)) throw new HttpError(400, 'Số tiền không hợp lệ');
+  t.amount = amount;
+  if (QTY_TYPES.includes(type)) {
+    const qty = Number(b.qty ?? existing.qty);
+    if (!(qty > 0 && qty < 1e9)) throw new HttpError(400, 'Số lượng không hợp lệ');
+    t.qty = Math.round(qty * 1000) / 1000;
+  } else if (type === 'withdraw') {
+    const p = Number(b.principal ?? existing.principal);
+    t.principal = p > 0 ? Math.round(p) : amount;
+  } else {
+    delete t.qty;
+  }
+  const time = new Date(b.time ?? existing.time ?? Date.now());
+  if (isNaN(time)) throw new HttpError(400, 'Thời gian không hợp lệ');
+  t.time = time.toISOString();
+  t.category = str(b.category ?? existing.category, 40);
+  t.note = str(b.note ?? existing.note, 300);
+  if (b.member != null) t.member = str(b.member, 30);
+  if (b.pending != null) t.pending = !!b.pending;
+  return t;
+}
+
+/* ------------------------------------------------------------------ auth */
+
+const seenAt = new Map();
+function auth(req) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const ref = token && store.byToken.get(sha(token));
+  if (!ref) throw new HttpError(401, 'Thiết bị chưa đăng nhập hoặc đã bị gỡ');
+  const f = store.data.families[ref.familyId];
+  const d = f && f.devices.find((x) => x.id === ref.deviceId);
+  if (!d) throw new HttpError(401, 'Thiết bị đã bị gỡ');
+  if (d.approved === false) throw new HttpError(403, 'Đang chờ chủ gia đình duyệt thiết bị này', { pending: true, familyName: f.name });
+  const t = Date.now();
+  if (t - (seenAt.get(d.id) || 0) > 60_000) {
+    d.lastSeen = now();
+    seenAt.set(d.id, t);
+    store.save();
+  }
+  return { f, d };
+}
+
+function requireOwner(d) {
+  if (!d.owner) throw new HttpError(403, 'Chỉ quản trị viên gia đình mới làm được việc này');
+}
+
+/* ------------------------------------------------------------------ routes */
+
+const routes = [];
+const route = (method, pattern, handler) => {
+  const keys = [];
+  const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => (keys.push(k), '([^/]+)')) + '$');
+  routes.push({ method, re, keys, handler });
+};
+
+// Tạo gia đình mới
+route('POST', '/api/family', async (req) => {
+  const b = await readJSON(req);
+  rateLimit(clientIp(req), 20);
+  const name = str(b.familyName, 50) || 'Gia đình';
+  let code;
+  do code = genCode(); while (store.byCode.has(code));
+  const { token, device } = newDevice(b, { owner: true, ua: req.headers['user-agent'] });
+  const f = {
+    id: id(8), name, code, createdAt: now(), rev: 1,
+    settings: {
+      requireApproval: false,
+      goldType: 'ring',
+      manualGold: null,
+      manualUsd: null,
+      opening: { cash: 0, savings: 0, goldQty: 0, goldCost: 0, usdQty: 0, usdCost: 0 },
+      categories: DEFAULT_CATEGORIES,
+      budget: 0,
+    },
+    devices: [device],
+    txs: [],
+    unparsed: [],
+  };
+  store.data.families[f.id] = f;
+  store.reindex();
+  store.save();
+  return { token };
+});
+
+// Vào gia đình bằng mã
+route('POST', '/api/join', async (req) => {
+  const b = await readJSON(req);
+  rateLimit(clientIp(req));
+  const fid = store.byCode.get(normCode(b.code));
+  if (!fid) throw new HttpError(404, 'Mã gia đình không đúng');
+  const f = store.data.families[fid];
+  const approved = !f.settings.requireApproval;
+  const { token, device } = newDevice(b, { approved, ua: req.headers['user-agent'] });
+  f.devices.push(device);
+  store.reindex();
+  bump(f);
+  return { token, pending: !approved, familyName: f.name };
+});
+
+route('GET', '/api/state', async (req, p, q) => {
+  const { f, d } = auth(req);
+  if (q.get('rev') && Number(q.get('rev')) === (f.rev || 0)) return { changed: false, rev: f.rev };
+  return familyState(f, d);
+});
+
+route('GET', '/api/rates', async (req, p, q) => {
+  auth(req);
+  return getRates(q.get('force') === '1');
+});
+
+/* ---- giao dịch ---- */
+route('POST', '/api/txs', async (req) => {
+  const { f, d } = auth(req);
+  const b = await readJSON(req);
+  const t = validateTx(b);
+  t.id = id(8);
+  t.member = t.member || d.member;
+  t.deviceId = d.id;
+  t.source = b.source === 'paste' ? 'paste' : 'manual';
+  t.pending = false;
+  t.createdAt = now();
+  t.updatedAt = t.createdAt;
+  f.txs.push(t);
+  bump(f);
+  return { tx: t, rev: f.rev };
+});
+
+route('PUT', '/api/txs/:id', async (req, p) => {
+  const { f, d } = auth(req);
+  const b = await readJSON(req);
+  const i = f.txs.findIndex((x) => x.id === p.id);
+  if (i < 0) throw new HttpError(404, 'Không tìm thấy giao dịch');
+  const t = validateTx(b, f.txs[i]);
+  if (b.pending == null) t.pending = false;
+  t.updatedAt = now();
+  t.updatedBy = d.member;
+  f.txs[i] = t;
+  bump(f);
+  return { tx: t, rev: f.rev };
+});
+
+route('DELETE', '/api/txs/:id', async (req, p) => {
+  const { f } = auth(req);
+  const i = f.txs.findIndex((x) => x.id === p.id);
+  if (i < 0) throw new HttpError(404, 'Không tìm thấy giao dịch');
+  f.txs.splice(i, 1);
+  bump(f);
+  return { ok: true, rev: f.rev };
+});
+
+// Đọc thử 1 tin nhắn ngân hàng (dán tay)
+route('POST', '/api/parse', async (req) => {
+  auth(req);
+  const b = await readJSON(req);
+  const r = parseBankMessage(b.text);
+  if (!r) throw new HttpError(422, 'Không đọc được số tiền trong tin nhắn này');
+  return r;
+});
+
+route('DELETE', '/api/unparsed/:id', async (req, p) => {
+  const { f } = auth(req);
+  f.unparsed = (f.unparsed || []).filter((x) => x.id !== p.id);
+  bump(f);
+  return { ok: true };
+});
+
+/* ---- gia đình & thiết bị ---- */
+route('GET', '/api/devices', async (req) => {
+  const { f, d } = auth(req);
+  return { devices: f.devices.map((x) => publicDevice(x, d)) };
+});
+
+route('PATCH', '/api/devices/me', async (req) => {
+  const { f, d } = auth(req);
+  const b = await readJSON(req);
+  if (b.name != null) d.name = str(b.name, 40) || d.name;
+  if (b.member != null) d.member = str(b.member, 30) || d.member;
+  bump(f);
+  return { ok: true };
+});
+
+route('POST', '/api/devices/me/hook', async (req) => {
+  const { f, d } = auth(req);
+  d.hookToken = id(18);
+  store.reindex();
+  bump(f);
+  return { hookToken: d.hookToken };
+});
+
+route('PATCH', '/api/devices/:id', async (req, p) => {
+  const { f, d } = auth(req);
+  requireOwner(d);
+  const b = await readJSON(req);
+  const t = f.devices.find((x) => x.id === p.id);
+  if (!t) throw new HttpError(404, 'Không tìm thấy thiết bị');
+  if (b.approved != null) t.approved = !!b.approved;
+  if (b.owner != null) {
+    if (!b.owner && f.devices.filter((x) => x.owner).length <= 1 && t.owner)
+      throw new HttpError(400, 'Gia đình cần ít nhất 1 quản trị viên');
+    t.owner = !!b.owner;
+  }
+  if (b.member != null) t.member = str(b.member, 30) || t.member;
+  if (b.name != null) t.name = str(b.name, 40) || t.name;
+  bump(f);
+  return { ok: true };
+});
+
+route('DELETE', '/api/devices/:id', async (req, p) => {
+  const { f, d } = auth(req);
+  if (p.id !== d.id) requireOwner(d);
+  const t = f.devices.find((x) => x.id === p.id);
+  if (!t) throw new HttpError(404, 'Không tìm thấy thiết bị');
+  if (t.owner && f.devices.filter((x) => x.owner && x.approved !== false).length <= 1 && f.devices.length > 1)
+    throw new HttpError(400, 'Hãy chỉ định quản trị viên khác trước khi gỡ thiết bị này');
+  f.devices = f.devices.filter((x) => x.id !== p.id);
+  if (!f.devices.length) {
+    delete store.data.families[f.id];
+  }
+  store.reindex();
+  bump(f);
+  return { ok: true };
+});
+
+route('POST', '/api/family/code', async (req) => {
+  const { f, d } = auth(req);
+  requireOwner(d);
+  let code;
+  do code = genCode(); while (store.byCode.has(code));
+  f.code = code;
+  store.reindex();
+  bump(f);
+  return { code };
+});
+
+route('PUT', '/api/family/settings', async (req) => {
+  const { f, d } = auth(req);
+  const b = await readJSON(req);
+  const s = f.settings;
+  if (b.name != null) {
+    requireOwner(d);
+    f.name = str(b.name, 50) || f.name;
+  }
+  if (b.requireApproval != null) {
+    requireOwner(d);
+    s.requireApproval = !!b.requireApproval;
+  }
+  if (b.goldType != null) s.goldType = b.goldType === 'bar' ? 'bar' : 'ring';
+  const price = (v) => (v && Number(v.buy) > 0 && Number(v.sell) > 0 ? { buy: Math.round(+v.buy), sell: Math.round(+v.sell), at: now() } : null);
+  if ('manualGold' in b) s.manualGold = price(b.manualGold);
+  if ('manualUsd' in b) s.manualUsd = price(b.manualUsd);
+  if (b.opening) {
+    const o = {};
+    for (const k of ['cash', 'savings', 'goldQty', 'goldCost', 'usdQty', 'usdCost']) {
+      const v = Number(b.opening[k]);
+      o[k] = Number.isFinite(v) ? v : 0;
+    }
+    s.opening = o;
+  }
+  if (b.budget != null) s.budget = Math.max(0, Math.round(Number(b.budget) || 0));
+  if (b.categories) {
+    const clean = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((x) => str(x, 40)).filter(Boolean))].slice(0, 40);
+    const e = clean(b.categories.expense);
+    const i = clean(b.categories.income);
+    if (e.length) s.categories.expense = e;
+    if (i.length) s.categories.income = i;
+  }
+  bump(f);
+  return { settings: s };
+});
+
+/* ---- webhook nhận thông báo ngân hàng ----
+ * POST /hook/<token>  body: text thuần, hoặc JSON {text|message|body|content|title}
+ * GET  /hook/<token>?text=...  (cho app chuyển tiếp chỉ hỗ trợ GET)
+ */
+async function hookHandler(req, p, q) {
+  const ref = store.byHook.get(p.token);
+  if (!ref) throw new HttpError(404, 'Webhook không tồn tại');
+  const f = store.data.families[ref.familyId];
+  const d = f && f.devices.find((x) => x.id === ref.deviceId);
+  if (!d) throw new HttpError(404, 'Webhook không tồn tại');
+  let text = q.get('text') || q.get('message') || '';
+  if (req.method === 'POST') {
+    const raw = await readBody(req, 64 * 1024);
+    try {
+      const j = JSON.parse(raw);
+      text = typeof j === 'string' ? j : [j.title, j.text || j.message || j.body || j.content || j.msg || j.sms].filter(Boolean).join('\n');
+    } catch {
+      if (/^[\w%+.-]+=/.test(raw) && raw.includes('=')) {
+        const u = new URLSearchParams(raw);
+        text = u.get('text') || u.get('message') || u.get('body') || u.get('content') || raw;
+      } else text = raw || text;
+    }
+  }
+  text = String(text || '').trim().slice(0, 2000);
+  if (!text) throw new HttpError(400, 'Thiếu nội dung tin nhắn');
+
+  // chống trùng (app chuyển tiếp hay gửi 2 lần)
+  const h = sha(text);
+  const dupe = f.txs.find((t) => t.rawHash === h && Date.now() - new Date(t.createdAt) < 6 * 3600e3);
+  if (dupe) return { ok: true, duplicate: true };
+
+  const r = parseBankMessage(text);
+  if (!r) {
+    f.unparsed = [{ id: id(6), text, member: d.member, at: now() }, ...(f.unparsed || [])].slice(0, 30);
+    bump(f);
+    return { ok: false, message: 'Không đọc được số tiền, đã lưu vào mục chờ xử lý' };
+  }
+  const t = {
+    id: id(8),
+    type: r.type,
+    amount: r.amount,
+    time: r.time,
+    category: '',
+    note: [r.bank, r.note].filter(Boolean).join(' · ').slice(0, 300),
+    member: d.member,
+    deviceId: d.id,
+    source: 'bank',
+    bank: r.bank,
+    balance: r.balance,
+    raw: text,
+    rawHash: h,
+    pending: true,
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  f.txs.push(t);
+  bump(f);
+  return { ok: true, tx: { type: t.type, amount: t.amount, time: t.time } };
+}
+route('POST', '/hook/:token', hookHandler);
+route('GET', '/hook/:token', hookHandler);
+
+route('GET', '/api/health', async () => ({ ok: true, time: now() }));
+
+/* ------------------------------------------------------------------ static */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.ico': 'image/x-icon',
+};
+
+function serveStatic(req, res, pathname) {
+  let rel = decodeURIComponent(pathname);
+  if (rel === '/' || !path.extname(rel)) rel = '/index.html';
+  const file = path.normalize(path.join(PUBLIC, rel));
+  if (!file.startsWith(PUBLIC + path.sep)) {
+    res.writeHead(403).end();
+    return;
+  }
+  fs.readFile(file, (err, buf) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found');
+      return;
+    }
+    const ext = path.extname(file);
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': ext === '.html' || rel === '/sw.js' ? 'no-cache' : 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(buf);
+  });
+}
+
+/* ------------------------------------------------------------------ server */
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const isApi = url.pathname.startsWith('/api/') || url.pathname.startsWith('/hook/');
+  if (isApi && req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    });
+    res.end();
+    return;
+  }
+  if (!isApi) return serveStatic(req, res, url.pathname);
+  try {
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = url.pathname.match(r.re);
+      if (!m) continue;
+      const params = {};
+      r.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+      const out = await r.handler(req, params, url.searchParams);
+      return send(res, 200, out, url.pathname.startsWith('/hook/') ? { 'Access-Control-Allow-Origin': '*' } : {});
+    }
+    throw new HttpError(404, 'Không tìm thấy');
+  } catch (e) {
+    if (e instanceof HttpError) return send(res, e.status, { error: e.message, ...(e.extra || {}) });
+    console.error(e);
+    return send(res, 500, { error: 'Lỗi máy chủ' });
+  }
+});
+
+function shutdown() {
+  try {
+    store.flush();
+  } finally {
+    process.exit(0);
+  }
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Sổ Thu Chi Gia Đình chạy tại http://localhost:${PORT}`));
+  getRates().catch(() => {});
+}
+
+module.exports = { server, store };

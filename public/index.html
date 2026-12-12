@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Thu Chi">
+  <title>Sổ Thu Chi Gia Đình</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app" class="app"></div>
+
+  <nav id="tabbar" class="tabbar" hidden>
+    <a href="#/" data-tab="home"><span class="ti">◎</span><span>Tổng quan</span></a>
+    <a href="#/txs" data-tab="txs"><span class="ti">☰</span><span>Giao dịch</span></a>
+    <button id="fab" class="fab" aria-label="Thêm giao dịch">+</button>
+    <a href="#/assets" data-tab="assets"><span class="ti">◈</span><span>Tài sản</span></a>
+    <a href="#/settings" data-tab="settings"><span class="ti">⚙</span><span>Gia đình</span></a>
+  </nav>
+
+  <div id="sheet-backdrop" class="backdrop" hidden></div>
+  <section id="sheet" class="sheet" hidden aria-modal="true" role="dialog"></section>
+  <div id="toast" class="toast" hidden></div>
+  <div id="tip" class="tip" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

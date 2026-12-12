@@ -1,0 +1,13 @@
+{
+  "name": "so-thu-chi-gia-dinh",
+  "version": "1.0.0",
+  "description": "Webapp quản lý thu chi gia đình (mobile-first), dashboard tài sản, giá vàng 9999, tỷ giá USD, nhận thông báo ngân hàng",
+  "main": "server.js",
+  "private": true,
+  "type": "commonjs",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}
