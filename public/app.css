@@ -322,3 +322,15 @@ body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 
 .sp .mid > b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sp .mid span b { display: inline; font-weight: 600; }
 .sp .amt { text-align: right; white-space: nowrap; }
+
+/* bấm vào tổng để xem giao dịch; lọc theo người */
+.tile.tap, .inout [data-only], .tbl td[data-list] { cursor: pointer; }
+.tile.tap:active, .inout [data-only]:active { opacity: .7; }
+.tbl u { text-decoration-color: var(--axis); text-underline-offset: 3px; }
+.pick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.pick button { border: 1px solid var(--line); background: var(--card); border-radius: 12px; min-height: 44px; padding: 0 12px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+.chips.people { padding-top: 0; }
+.chips.people .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.card.total .hero { font-size: 28px; margin: 0; }
+.monthbar.span { padding: 4px 4px 4px 14px; }
+.monthbar.span button { width: auto; padding: 0 12px; font-size: 13px; color: var(--accent); }

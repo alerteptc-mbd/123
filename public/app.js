@@ -73,6 +73,8 @@ const S = {
   month: ym(new Date()),
   filter: 'all',
   query: '',
+  member: '', // lọc theo người ở trang Giao dịch
+  span: 0, // >0: trang Giao dịch xem gộp nhiều tháng, tính lùi từ S.month
   showTable: false,
   range: localStorage.getItem('tc_range') === '12' ? 12 : 6,
   allCats: false,
@@ -359,14 +361,17 @@ function monthTxs(key) {
   return S.data.txs.filter((t) => ym(new Date(t.time)) === key);
 }
 
+/** phần được tính là thu / chi của 1 giao dịch (rút tiết kiệm: chỉ phần lãi là thu) */
+const inOf = (t) => (t.type === 'income' ? t.amount : t.type === 'withdraw' && t.principal ? Math.max(0, t.amount - t.principal) : 0);
+const outOf = (t) => (t.type === 'expense' ? t.amount : 0);
+
 function monthSummary(key) {
   let income = 0, expense = 0;
   const byCat = new Map(), byMember = new Map();
   const byMethod = { cash: 0, bank: 0 };
   for (const t of monthTxs(key)) {
-    if (t.type === 'income') income += t.amount;
-    else if (t.type === 'withdraw' && t.principal && t.amount > t.principal) income += t.amount - t.principal;
-    else if (t.type === 'expense') {
+    income += inOf(t);
+    if (t.type === 'expense') {
       expense += t.amount;
       byMethod[methodOf(t)] += t.amount;
       const c = t.category || 'Chưa phân loại';
@@ -593,15 +598,16 @@ function trendHTML() {
   });
   svg += '</svg>';
   const table = `<table class="tbl num"><tr><th>Tháng</th><th>Thu</th><th>Chi</th><th>Còn lại</th></tr>${rows.map((r) =>
-    `<tr><td>${monthLabel(r.k).replace('Tháng ', 'T')}</td><td>${fmtShort(r.income)}</td><td>${fmtShort(r.expense)}</td><td class="${r.net >= 0 ? 'pos' : 'neg'}">${fmtShort(r.net)}</td></tr>`).join('')}</table>`;
+    `<tr><td>${monthLabel(r.k).replace('Tháng ', 'T')}</td><td data-list="income" data-month="${r.k}"><u>${fmtShort(r.income)}</u></td><td data-list="expense" data-month="${r.k}"><u>${fmtShort(r.expense)}</u></td><td class="${r.net >= 0 ? 'pos' : 'neg'}">${fmtShort(r.net)}</td></tr>`).join('')}</table>`;
   const act = rows.filter((r) => r.income || r.expense), tot = (k) => rows.reduce((s, r) => s + r[k], 0);
   const lab = (k) => k.split('-').reverse().join('/').replace(/^0/, '');
   const sumUp = `<div class="small muted" style="margin:-4px 0 10px">${lab(months[0])} – ${lab(months[months.length - 1])}</div>
-    <div class="tiles" style="margin-bottom:12px"><div class="tile"><div class="k">Tổng thu</div><div class="v num pos">${fmtShort(tot('income'))}</div></div>
-      <div class="tile"><div class="k">Tổng chi</div><div class="v num neg">${fmtShort(tot('expense'))}</div></div>
+    <div class="tiles" style="margin-bottom:12px"><div class="tile tap" role="button" tabindex="0" data-list="income" data-span="${S.range}"><div class="k">Tổng thu ›</div><div class="v num pos">${fmtShort(tot('income'))}</div></div>
+      <div class="tile tap" role="button" tabindex="0" data-list="expense" data-span="${S.range}"><div class="k">Tổng chi ›</div><div class="v num neg">${fmtShort(tot('expense'))}</div></div>
       <div class="tile"><div class="k">Chi TB/tháng</div><div class="v num">${fmtShort(tot('expense') / (act.length || 1))}</div></div></div>`;
   return { html: `${sumUp}<div class="keys"><span><i style="background:var(--income)"></i>Thu</span><span><i style="background:var(--expense)"></i>Chi</span></div>
     <div class="chart" id="trend">${svg}</div>
+    <div class="pick" id="trend-pick" hidden></div>
     <button class="linkbtn" id="toggle-table">${S.showTable ? 'Ẩn bảng số liệu' : 'Xem bảng số liệu'}</button>${S.showTable ? table : ''}`, rows };
 }
 function niceMax(v) {
@@ -610,7 +616,7 @@ function niceMax(v) {
   return 10 * p;
 }
 
-function txRowHTML(t) {
+function txRowHTML(t, interestOnly) {
   const ty = TYPES[t.type];
   if (t.type === 'transfer') {
     const self = t.member === t.toMember;
@@ -628,6 +634,9 @@ function txRowHTML(t) {
     : ty.label + (t.qty ? (t.type.startsWith('gold') ? ` ${fmtN(t.qty, 3)} chỉ` : ` ${fmtN(t.qty, 2)} USD`) : '');
   const sub = [fmtTime(t.time), t.member, METHOD[methodOf(t)].label, t.note].filter(Boolean).join(' · ');
   // xanh = tiền vào, đỏ = tiền ra; gửi/rút tiết kiệm, vàng, USD chỉ đổi dạng tài sản nên để màu thường
+  if (interestOnly) return `<div class="tx" data-id="${esc(t.id)}"><div class="ic in">🏦</div>
+    <div class="mid"><div class="t1">Lãi ${esc((bk && (bk.bookName || bk.bank)) || 'tiết kiệm')}</div><div class="t2">${esc([fmtTime(t.time), t.member, 'rút gốc ' + fmtShort(t.principal)].filter(Boolean).join(' · '))}</div></div>
+    <div class="amt num pos">+${fmtN(inOf(t))}<small>Lãi tiết kiệm</small></div></div>`;
   const cls = t.type === 'income' ? 'pos' : t.type === 'expense' ? 'neg' : '';
   return `<div class="tx" data-id="${esc(t.id)}"><div class="ic ${t.type === 'income' ? 'in' : t.type === 'expense' ? 'out' : ''}">${iconOf(t)}</div>
     <div class="mid"><div class="t1">${esc(title)}${t.pending ? '<span class="badge">chờ duyệt</span>' : ''}${t.source === 'bank' && !t.pending ? '<span class="badge bank">NH</span>' : ''}${t.source === 'auto' ? '<span class="badge bank">định kỳ</span>' : ''}</div><div class="t2">${esc(sub)}</div></div>
@@ -635,6 +644,12 @@ function txRowHTML(t) {
 }
 function bindTxRows(root = app) {
   $$('.tx', root).forEach((el) => el.onclick = () => openTxSheet(S.data.txs.find((t) => t.id === el.dataset.id)));
+}
+
+/** mở trang Giao dịch đã lọc sẵn */
+function openTxList(f) {
+  Object.assign(S, { filter: 'all', member: '', query: '', span: 0 }, f);
+  location.hash = '#/txs';
 }
 
 function renderHome() {
@@ -661,8 +676,8 @@ function renderHome() {
     <div class="card">
       <h2>Thu chi ${monthLabel(S.month).toLowerCase()}</h2>
       <div class="tiles">
-        <div class="tile"><div class="k">Tiền vào</div><div class="v num pos">${fmtShort(m.income)}</div></div>
-        <div class="tile"><div class="k">Tiền ra</div><div class="v num neg">${fmtShort(m.expense)}</div></div>
+        <div class="tile tap" role="button" tabindex="0" data-list="income"><div class="k">Tiền vào ›</div><div class="v num pos">${fmtShort(m.income)}</div></div>
+        <div class="tile tap" role="button" tabindex="0" data-list="expense"><div class="k">Tiền ra ›</div><div class="v num neg">${fmtShort(m.expense)}</div></div>
         <div class="tile"><div class="k">Còn lại</div><div class="v num ${m.net >= 0 ? 'pos' : 'neg'}">${fmtShort(m.net)}</div></div>
       </div>
       ${m.expense ? `<div class="small muted" style="margin-top:10px">Đã chi: 💵 tiền mặt <b>${fmtShort(m.byMethod.cash)}</b> (${Math.round(m.byMethod.cash / m.expense * 100)}%) · 🏦 chuyển khoản <b>${fmtShort(m.byMethod.bank)}</b> (${Math.round(m.byMethod.bank / m.expense * 100)}%)</div>` : ''}
@@ -674,7 +689,7 @@ function renderHome() {
     ${m.members.length > 1 ? `<div class="card"><h2>Ai chi nhiều?</h2>${catBarsHTML(m.members, m.expense || 1, 'member')}</div>` : ''}
     <div class="card"><h2>Thu & chi <span class="pillseg">${[6, 12].map((n) => `<button data-range="${n}" class="${S.range === n ? 'on' : ''}" aria-pressed="${S.range === n}">${n} tháng</button>`).join('')}</span></h2>${trend.html}</div>
     <div class="card"><h2>Giao dịch gần đây <a href="#/txs" class="small">Xem tất cả ›</a></h2>
-      ${recent.length ? recent.map(txRowHTML).join('') : '<div class="empty">Chưa có giao dịch. Bấm nút <b>+</b> để thêm.</div>'}</div>`;
+      ${recent.length ? recent.map((t) => txRowHTML(t)).join('') : '<div class="empty">Chưa có giao dịch. Bấm nút <b>+</b> để thêm.</div>'}</div>`;
 
   bindMonthBar();
   bindTxRows();
@@ -688,7 +703,13 @@ function renderHome() {
   $$('[data-range]').forEach((b) => b.onclick = () => { S.range = +b.dataset.range; localStorage.setItem('tc_range', S.range); render(); });
   if ($('#more-cats')) $('#more-cats').onclick = () => { S.allCats = !S.allCats; render(); };
   $('#toggle-table').onclick = () => { S.showTable = !S.showTable; render(); };
-  $$('[data-cat]', app).forEach((el) => el.onclick = () => { S.filter = 'expense'; S.query = el.dataset.cat; location.hash = '#/txs'; });
+  $$('[data-cat]', app).forEach((el) => el.onclick = () => openTxList({ filter: 'expense', query: el.dataset.cat }));
+  $$('.hb[data-member]', app).forEach((el) => el.onclick = () => openTxList({ filter: 'expense', member: el.dataset.member }));
+  const bindList = (root) => $$('[data-list]', root).forEach((el) => {
+    el.onclick = () => openTxList({ filter: el.dataset.list, span: +el.dataset.span || 0, month: el.dataset.month || S.month });
+    el.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); } };
+  });
+  bindList(app);
   $$('[data-tip]').forEach((el) => {
     const show = (e) => { const [n, v, pc] = el.dataset.tip.split('|'); const r = el.getBoundingClientRect();
       tip.show(`<div class="t">${esc(n)}</div><div class="r"><b class="num">${fmt(+v)}</b><span class="muted">${pc}%</span></div>`, r.left + r.width / 2, r.top); };
@@ -704,7 +725,15 @@ function renderHome() {
         <div class="r"><i style="background:var(--expense)"></i><b class="num">${fmt(r.expense)}</b><span class="muted">Chi</span></div>
         <div class="r"><b class="num ${r.net >= 0 ? 'pos' : 'neg'}">${fmtSigned(r.net)}</b><span class="muted">Còn lại</span></div>`, b.left + b.width / 2, b.top);
     };
-    el.addEventListener('pointerenter', show); el.addEventListener('click', show);
+    el.addEventListener('pointerenter', show);
+    // chạm vào 1 tháng: hiện nút mở danh sách thu / chi của đúng tháng đó
+    el.addEventListener('click', () => {
+      show();
+      const r = trend.rows[+el.dataset.i], box = $('#trend-pick');
+      box.hidden = false;
+      box.innerHTML = `<button data-list="income" data-month="${r.k}"><span>Thu T${+r.k.slice(5)}</span><b class="num pos">${fmtShort(r.income)} ›</b></button><button data-list="expense" data-month="${r.k}"><span>Chi T${+r.k.slice(5)}</span><b class="num neg">${fmtShort(r.expense)} ›</b></button>`;
+      bindList(box);
+    });
     el.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') tip.hide(); });
   });
 }
@@ -718,7 +747,7 @@ function filterTx(t) {
   switch (S.filter) {
     case 'pending': return t.pending;
     case 'expense': return t.type === 'expense';
-    case 'income': return t.type === 'income';
+    case 'income': return inOf(t) > 0;
     case 'transfer': return t.type === 'transfer';
     case 'cash': return methodOf(t) === 'cash' || (t.type === 'transfer' && t.toMethod === 'cash');
     case 'bank': return methodOf(t) === 'bank' || (t.type === 'transfer' && t.toMethod === 'bank');
@@ -730,29 +759,40 @@ function filterTx(t) {
 }
 function renderTxs() {
   const q = S.query.trim().toLowerCase();
-  const base = S.filter === 'pending' ? S.data.txs : monthTxs(S.month);
-  const list = base.filter(filterTx).filter((t) => !q || [t.category, t.note, t.member, t.toMember, TYPES[t.type].label].join(' ').toLowerCase().includes(q))
-    .sort((a, b) => b.time.localeCompare(a.time));
+  const pending = S.filter === 'pending', first = S.span ? shiftMonth(S.month, 1 - S.span) : S.month;
+  const period = pending ? 'Tất cả giao dịch chờ duyệt' : S.span ? `${monthLabel(first)} – ${monthLabel(S.month).replace('Tháng ', '')}` : monthLabel(S.month);
+  const base = pending ? S.data.txs : S.span ? S.data.txs.filter((t) => { const k = ym(new Date(t.time)); return k >= first && k <= S.month; }) : monthTxs(S.month);
+  const all = base.filter(filterTx).filter((t) => !q || [t.category, t.note, t.member, t.toMember, TYPES[t.type].label].join(' ').toLowerCase().includes(q));
+  const isOf = (t, m) => t.member === m || (t.type === 'transfer' && t.toMember === m);
+  const list = all.filter((t) => !S.member || isOf(t, S.member)).sort((a, b) => b.time.localeCompare(a.time));
+  const one = S.filter === 'income' ? inOf : S.filter === 'expense' ? outOf : null; // đang xem riêng thu hoặc riêng chi
+  const sumBy = (l, f) => l.reduce((s, t) => s + f(t), 0);
+  const people = [['', 'Cả nhà'], ...S.data.members.map((m) => [m, m])];
   const groups = new Map();
   for (const t of list) {
     const k = new Date(t.time).toDateString();
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(t);
   }
-  let tIn = 0, tOut = 0;
-  list.forEach((t) => { if (t.type === 'income') tIn += t.amount; if (t.type === 'expense') tOut += t.amount; });
-  app.innerHTML = `${header('Giao dịch', S.filter === 'pending' ? 'Tất cả giao dịch chờ duyệt' : monthLabel(S.month))}
-    ${S.filter === 'pending' ? '' : monthBar()}
+  const tIn = sumBy(list, inOf), tOut = sumBy(list, outOf);
+  app.innerHTML = `${header('Giao dịch', period)}
+    ${pending ? '' : S.span ? `<div class="monthbar span"><b>${period}</b><button id="span-x">Xem 1 tháng ✕</button></div>` : monthBar()}
     <div class="chips">${FILTERS.map(([k, n]) => `<button class="chip ${S.filter === k ? 'on' : ''}" data-f="${k}">${n}${k === 'pending' ? ` (${S.data.txs.filter((t) => t.pending).length})` : ''}</button>`).join('')}</div>
     <input class="search" id="q" placeholder="🔍 Tìm theo mục, ghi chú, người nhập…" value="${esc(S.query)}">
-    <div class="inout num"><div><span>↓ Tiền vào</span><b class="pos">+${fmtShort(tIn)}</b></div><div><span>↑ Tiền ra</span><b class="neg">−${fmtShort(tOut)}</b></div></div>
+    <div class="chips people" aria-label="Lọc theo người">${people.map(([k, n], i) => `<button class="chip ${S.member === k ? 'on' : ''}" data-person="${i}">${esc(n)}${one ? ` <b class="num">${fmtShort(sumBy(k ? all.filter((t) => isOf(t, k)) : all, one))}</b>` : ''}</button>`).join('')}</div>
+    ${one ? `<div class="card total"><div class="small muted">${S.filter === 'income' ? 'Tổng thu' : 'Tổng chi'} · ${esc(S.member || 'Cả nhà')}${q ? ' · “' + esc(S.query.trim()) + '”' : ''}</div>
+        <div class="hero num ${S.filter === 'income' ? 'pos' : 'neg'}">${S.filter === 'income' ? '+' : '−'}${fmtN(sumBy(list, one))} <small>₫</small></div><div class="small muted">${list.length} giao dịch · ${esc(period.toLowerCase())}</div></div>`
+      : `<div class="inout num"><div role="button" tabindex="0" data-only="income"><span>↓ Tiền vào ›</span><b class="pos">+${fmtShort(tIn)}</b></div><div role="button" tabindex="0" data-only="expense"><span>↑ Tiền ra ›</span><b class="neg">−${fmtShort(tOut)}</b></div></div>`}
     <div class="card" style="padding-top:12px">${list.length ? [...groups.values()].map((g) => {
-      const sum = (k) => g.reduce((s, t) => s + (t.type === k ? t.amount : 0), 0), gi = sum('income'), go = sum('expense');
-      return `<div class="day"><span>${dayLabel(g[0].time)}</span><span class="num">${gi ? `<b class="pos">+${fmtShort(gi)}</b>` : ''} ${go ? `<b class="neg">−${fmtShort(go)}</b>` : ''}</span></div>${g.map(txRowHTML).join('')}`;
+      const gi = sumBy(g, inOf), go = sumBy(g, outOf);
+      return `<div class="day"><span>${dayLabel(g[0].time)}</span><span class="num">${gi ? `<b class="pos">+${fmtShort(gi)}</b>` : ''} ${go ? `<b class="neg">−${fmtShort(go)}</b>` : ''}</span></div>${g.map((t) => txRowHTML(t, S.filter === 'income' && t.type === 'withdraw')).join('')}`;
     }).join('') : '<div class="empty">Không có giao dịch phù hợp</div>'}</div>
-    <button class="btn ghost" id="csv">⬇️ Xuất Excel (CSV) tháng này</button>`;
+    <button class="btn ghost" id="csv">⬇️ Xuất Excel (CSV) danh sách này</button>`;
   bindMonthBar();
   bindTxRows();
+  $$('[data-person]').forEach((c) => c.onclick = () => { S.member = people[+c.dataset.person][0]; render(); });
+  $$('[data-only]').forEach((c) => c.onclick = () => { S.filter = c.dataset.only; render(); });
+  if ($('#span-x')) $('#span-x').onclick = () => { S.span = 0; render(); };
   $$('.chip[data-f]').forEach((c) => c.onclick = () => { S.filter = c.dataset.f; render(); });
   const qi = $('#q');
   qi.oninput = () => { S.query = qi.value; clearTimeout(qi._t); qi._t = setTimeout(() => { const pos = qi.selectionStart; render(); const n = $('#q'); n.focus(); n.setSelectionRange(pos, pos); }, 250); };
@@ -1488,7 +1528,7 @@ async function boot() {
 
 window.addEventListener('hashchange', () => {
   if (location.hash === '#/add') { openTxSheet(null); return; }
-  if (location.hash !== '#/txs') { S.query = ''; if (S.filter === 'pending') S.filter = 'all'; }
+  if (location.hash !== '#/txs') Object.assign(S, { query: '', filter: 'all', member: '', span: 0 });
   render(); window.scrollTo(0, 0);
   if (S.data) loadState().then((ch) => ch && render()).catch(() => {});
 });
