@@ -60,7 +60,8 @@ const CAT_ICON = {
   'Điện thoại & Internet': '📶', 'Trả nợ': '📄', 'Lương': '💼', 'Thưởng': '🎉', 'Kinh doanh': '📈',
   'Lãi tiết kiệm': '🏦', 'Được cho/tặng': '🧧', 'Thu nợ': '📥',
 };
-const METHOD = { cash: { label: 'Tiền mặt', short: 'TM', e: '💵' }, bank: { label: 'Chuyển khoản', short: 'CK', e: '🏦' } };
+// thứ tự ở đây là thứ tự nút trong form; chuyển khoản đứng trước và là mặc định
+const METHOD = { bank: { label: 'Chuyển khoản', short: 'CK', e: '🏦' }, cash: { label: 'Tiền mặt', short: 'TM', e: '💵' } };
 const methodOf = (t) => t.method || (t.source === 'bank' ? 'bank' : 'cash');
 const iconOf = (t) => (t.type === 'income' || t.type === 'expense') ? (CAT_ICON[t.category] || TYPES[t.type].e) : TYPES[t.type].e;
 
@@ -73,6 +74,8 @@ const S = {
   filter: 'all',
   query: '',
   showTable: false,
+  range: localStorage.getItem('tc_range') === '12' ? 12 : 6,
+  allCats: false,
 };
 
 async function api(path, opts = {}) {
@@ -124,6 +127,20 @@ function logout(silent) {
   if (!silent) toast('Đã thoát khỏi gia đình');
   render();
 }
+
+/* ============================================================ sáng / tối */
+const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.5 1.5M17.2 17.2l1.5 1.5M5.3 18.7l1.5-1.5M17.2 6.8l1.5-1.5"/></svg>';
+const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.2A8.3 8.3 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2z"/></svg>';
+const isDark = () => document.documentElement.dataset.theme === 'dark';
+const sysDark = window.matchMedia('(prefers-color-scheme: dark)');
+function toggleTheme() {
+  const next = isDark() ? 'light' : 'dark';
+  // chọn trùng với máy thì bỏ ghi nhớ, để app lại tự theo cài đặt của máy
+  if (next === (sysDark.matches ? 'dark' : 'light')) localStorage.removeItem('tc_theme'); else localStorage.setItem('tc_theme', next);
+  window.applyTheme(); render();
+}
+sysDark.addEventListener('change', () => { window.applyTheme(); if (S.data && $('#sheet').hidden) render(); });
+document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) toggleTheme(); });
 
 /* ============================================================ computations */
 function prices() {
@@ -394,6 +411,7 @@ function render() {
 function header(title, sub) {
   const me = S.data.me;
   return `<div class="top"><div style="flex:1;min-width:0"><h1>${esc(title)}</h1>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div>
+    <button class="theme-btn" data-theme-toggle aria-label="${isDark() ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'}">${isDark() ? ICON_SUN : ICON_MOON}</button>
     <span class="chip-me">👤 ${esc(me.member)}</span></div>`;
 }
 const monthBar = () => `<div class="monthbar"><button data-m="-1" aria-label="Tháng trước">‹</button><b>${monthLabel(S.month)}</b><button data-m="1" aria-label="Tháng sau">›</button></div>`;
@@ -508,18 +526,57 @@ function catBarsHTML(entries, total, kind = 'cat') {
       <div class="track"><div class="fill" style="width:${(v / max * 100).toFixed(1)}%"></div></div></div>`).join('')}</div>`;
 }
 
+/** màu gắn với danh mục, không đổi theo tháng: 8 mục chi nhiều nhất từ trước đến nay có màu riêng, còn lại màu xám */
+function catColors() {
+  const sum = new Map();
+  for (const t of S.data.txs) if (t.type === 'expense') { const c = t.category || 'Chưa phân loại'; sum.set(c, (sum.get(c) || 0) + t.amount); }
+  const top = [...sum.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map((x) => x[0]);
+  const order = S.data.family.settings.categories.expense;
+  const pos = (c) => { const i = order.indexOf(c); return i < 0 ? 999 : i; };
+  top.sort((a, b) => pos(a) - pos(b) || a.localeCompare(b));
+  return (c) => (top.includes(c) ? `var(--c${top.indexOf(c) + 1})` : 'var(--c0)');
+}
+/** chi theo danh mục của tháng trước; tháng đang chạy thì chỉ lấy đến cùng ngày để so cho công bằng */
+function prevSpend() {
+  const cur = S.month === ym(new Date()), day = new Date().getDate(), by = new Map();
+  let total = 0;
+  for (const t of monthTxs(shiftMonth(S.month, -1))) {
+    if (t.type !== 'expense' || (cur && new Date(t.time).getDate() > day)) continue;
+    const c = t.category || 'Chưa phân loại';
+    by.set(c, (by.get(c) || 0) + t.amount); total += t.amount;
+  }
+  return { by, total, label: cur ? 'cùng kỳ tháng trước' : 'tháng trước' };
+}
+function spendHTML(m) {
+  if (!m.cats.length) return '<div class="empty">Chưa có khoản chi nào trong tháng</div>';
+  const color = catColors(), prev = prevSpend(), total = m.expense;
+  const pct = (v) => { const p = v / total * 100; return p < 1 ? '<1%' : Math.round(p) + '%'; };
+  const diff = (v, p) => { const d = v - p; return Math.abs(d) < 1000 ? 'không đổi' : `<b class="${d > 0 ? 'neg' : 'pos'}">${d > 0 ? '▲' : '▼'} ${fmtShort(Math.abs(d))}</b>`; };
+  const HEAD = 5, head = m.cats.slice(0, HEAD), rest = m.cats.slice(HEAD), restSum = rest.reduce((s, x) => s + x[1], 0);
+  const seg = (n, v, bg, e, attr) => `<span ${attr} style="flex:${v} 1 0;background:${bg}" title="${esc(n)} ${pct(v)}">${v / total >= 0.09 ? e : ''}</span>`;
+  const shown = S.allCats ? m.cats : head;
+  return `<div class="spend-top"><div class="hero num">${fmtN(total)} <small>₫</small></div>
+      ${prev.total ? `<div class="small muted">${diff(total, prev.total)} so với ${prev.label} (${fmtShort(prev.total)})</div>` : ''}</div>
+    <div class="strip" role="img" aria-label="Tỉ lệ chi theo danh mục">${head.map(([n, v]) => seg(n, v, color(n), CAT_ICON[n] || '•', `data-cat="${esc(n)}"`)).join('')}${restSum ? seg('Các mục còn lại', restSum, 'var(--c0)', '…', '') : ''}</div>
+    <div class="spend">${shown.map(([n, v]) => `<div class="sp" data-cat="${esc(n)}"><span class="ic" style="--c:${color(n)}">${CAT_ICON[n] || '•'}</span>
+      <div class="mid"><b>${esc(n)}</b><span class="small muted">${prev.total ? (prev.by.has(n) ? diff(v, prev.by.get(n)) : 'mới phát sinh') : ''}</span></div>
+      <div class="amt num"><b>${fmtN(v)}</b><span class="small muted">${pct(v)}</span></div></div>`).join('')}</div>
+    ${rest.length ? `<button class="linkbtn" id="more-cats">${S.allCats ? 'Thu gọn' : `Xem thêm ${rest.length} mục (${fmtShort(restSum)})`}</button>` : ''}`;
+}
+
 function trendHTML() {
   const months = [];
-  for (let i = 5; i >= 0; i--) months.push(shiftMonth(S.month, -i));
+  for (let i = S.range - 1; i >= 0; i--) months.push(shiftMonth(S.month, -i));
   const rows = months.map((k) => ({ k, ...monthSummary(k) }));
   const W = 340, H = 170, L = 38, B = 22, T = 8;
   const max = Math.max(1e6, ...rows.map((r) => Math.max(r.income, r.expense)));
   const nice = niceMax(max);
   const y = (v) => T + (H - T - B) * (1 - v / nice);
   const gw = (W - L) / rows.length, bw = Math.min(16, gw / 3.2);
-  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Thu chi 6 tháng">`;
-  for (let i = 0; i <= 3; i++) {
-    const v = nice * i / 3, yy = y(v);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Thu chi ${S.range} tháng">`;
+  const div = [3, 6, 1.5].includes(+(nice / Math.pow(10, Math.floor(Math.log10(nice)))).toFixed(1)) ? 3 : 4; // vạch chia ra số tròn
+  for (let i = 0; i <= div; i++) {
+    const v = nice * i / div, yy = y(v);
     svg += `<line class="${i ? 'grid' : 'base'}" x1="${L}" x2="${W}" y1="${yy}" y2="${yy}"/><text x="${L - 6}" y="${yy + 4}" text-anchor="end">${fmtShort(v).replace(' ', '')}</text>`;
   }
   rows.forEach((r, i) => {
@@ -531,13 +588,19 @@ function trendHTML() {
     };
     svg += bar(r.income, cx - bw - 1, 'var(--income)') + bar(r.expense, cx + 1, 'var(--expense)');
     const [yy, mm] = r.k.split('-');
-    svg += `<text x="${cx}" y="${H - 6}" text-anchor="middle" ${r.k === S.month ? 'style="fill:var(--ink);font-weight:700"' : ''}>T${+mm}${mm === '01' ? '/' + yy.slice(2) : ''}</text>`;
+    svg += `<text x="${cx}" y="${H - 6}" text-anchor="middle" ${r.k === S.month ? 'style="fill:var(--ink);font-weight:700"' : ''}>T${+mm}${mm === '01' && S.range === 6 ? '/' + yy.slice(2) : ''}</text>`;
     svg += `<rect class="hit" data-i="${i}" x="${L + gw * i}" y="${T}" width="${gw}" height="${H - T - B}" rx="6"/>`;
   });
   svg += '</svg>';
   const table = `<table class="tbl num"><tr><th>Tháng</th><th>Thu</th><th>Chi</th><th>Còn lại</th></tr>${rows.map((r) =>
     `<tr><td>${monthLabel(r.k).replace('Tháng ', 'T')}</td><td>${fmtShort(r.income)}</td><td>${fmtShort(r.expense)}</td><td class="${r.net >= 0 ? 'pos' : 'neg'}">${fmtShort(r.net)}</td></tr>`).join('')}</table>`;
-  return { html: `<div class="keys"><span><i style="background:var(--income)"></i>Thu</span><span><i style="background:var(--expense)"></i>Chi</span></div>
+  const act = rows.filter((r) => r.income || r.expense), tot = (k) => rows.reduce((s, r) => s + r[k], 0);
+  const lab = (k) => k.split('-').reverse().join('/').replace(/^0/, '');
+  const sumUp = `<div class="small muted" style="margin:-4px 0 10px">${lab(months[0])} – ${lab(months[months.length - 1])}</div>
+    <div class="tiles" style="margin-bottom:12px"><div class="tile"><div class="k">Tổng thu</div><div class="v num pos">${fmtShort(tot('income'))}</div></div>
+      <div class="tile"><div class="k">Tổng chi</div><div class="v num neg">${fmtShort(tot('expense'))}</div></div>
+      <div class="tile"><div class="k">Chi TB/tháng</div><div class="v num">${fmtShort(tot('expense') / (act.length || 1))}</div></div></div>`;
+  return { html: `${sumUp}<div class="keys"><span><i style="background:var(--income)"></i>Thu</span><span><i style="background:var(--expense)"></i>Chi</span></div>
     <div class="chart" id="trend">${svg}</div>
     <button class="linkbtn" id="toggle-table">${S.showTable ? 'Ẩn bảng số liệu' : 'Xem bảng số liệu'}</button>${S.showTable ? table : ''}`, rows };
 }
@@ -607,9 +670,9 @@ function renderHome() {
         <div class="small muted" style="margin-top:6px">Ngân sách ${fmtShort(budget)} · đã dùng ${Math.round(m.expense / budget * 100)}%${m.expense > budget ? ' — <b class="neg">vượt ' + fmtShort(m.expense - budget) + '</b>' : ''}</div>` : ''}
     </div>
     ${upcomingRules().length ? `<div class="card"><h2>📅 Định kỳ sắp tới <small>7 ngày</small></h2>${upcomingRules().map(({ r, d }) => { const l = ruleLine(r); return `<div class="list-row" data-rule-home="${esc(r.id)}" style="cursor:pointer"><div class="grow"><b>${esc(l.title)}</b><span class="small muted">${dayLabel(d.toISOString())} · ${esc(r.type === 'transfer' ? r.member + ' → ' + r.toMember : r.member)}</span></div><b class="num">${fmtShort(r.amount)}</b></div>`; }).join('')}</div>` : ''}
-    <div class="card"><h2>Tiêu dùng cho việc gì? <small>${m.cats.length} mục</small></h2>${catBarsHTML(m.cats, m.expense || 1)}</div>
+    <div class="card"><h2>Tiêu dùng cho việc gì?</h2>${spendHTML(m)}</div>
     ${m.members.length > 1 ? `<div class="card"><h2>Ai chi nhiều?</h2>${catBarsHTML(m.members, m.expense || 1, 'member')}</div>` : ''}
-    <div class="card"><h2>Thu & chi 6 tháng</h2>${trend.html}</div>
+    <div class="card"><h2>Thu & chi <span class="pillseg">${[6, 12].map((n) => `<button data-range="${n}" class="${S.range === n ? 'on' : ''}" aria-pressed="${S.range === n}">${n} tháng</button>`).join('')}</span></h2>${trend.html}</div>
     <div class="card"><h2>Giao dịch gần đây <a href="#/txs" class="small">Xem tất cả ›</a></h2>
       ${recent.length ? recent.map(txRowHTML).join('') : '<div class="empty">Chưa có giao dịch. Bấm nút <b>+</b> để thêm.</div>'}</div>`;
 
@@ -622,8 +685,10 @@ function renderHome() {
   $$('[data-bookb]').forEach((el) => el.onclick = () => openBookSheet(books().find((b) => b.id === el.dataset.bookb)));
   $('#rate-gold').onclick = () => openPriceSheet('gold');
   $('#rate-usd').onclick = () => openPriceSheet('usd');
+  $$('[data-range]').forEach((b) => b.onclick = () => { S.range = +b.dataset.range; localStorage.setItem('tc_range', S.range); render(); });
+  if ($('#more-cats')) $('#more-cats').onclick = () => { S.allCats = !S.allCats; render(); };
   $('#toggle-table').onclick = () => { S.showTable = !S.showTable; render(); };
-  $$('.hb[data-cat]').forEach((el) => el.onclick = () => { S.filter = 'expense'; S.query = el.dataset.cat; location.hash = '#/txs'; });
+  $$('[data-cat]', app).forEach((el) => el.onclick = () => { S.filter = 'expense'; S.query = el.dataset.cat; location.hash = '#/txs'; });
   $$('[data-tip]').forEach((el) => {
     const show = (e) => { const [n, v, pc] = el.dataset.tip.split('|'); const r = el.getBoundingClientRect();
       tip.show(`<div class="t">${esc(n)}</div><div class="r"><b class="num">${fmt(+v)}</b><span class="muted">${pc}%</span></div>`, r.left + r.width / 2, r.top); };
@@ -996,7 +1061,7 @@ function walletMoves(t) {
 }
 function openTxSheet(tx, preset = {}) {
   const editing = !!tx;
-  const t = tx ? { ...tx, method: methodOf(tx) } : { type: preset.type || 'expense', amount: preset.amount || 0, time: preset.time || new Date().toISOString(), category: '', note: preset.note || '', member: S.data.me.member, method: preset.method || 'cash' };
+  const t = tx ? { ...tx, method: methodOf(tx) } : { type: preset.type || 'expense', amount: preset.amount || 0, time: preset.time || new Date().toISOString(), category: '', note: preset.note || '', member: S.data.me.member, method: preset.method || 'bank' };
   if (!tx && preset.bookId) {
     const b = books().find((x) => x.id === preset.bookId);
     if (b) {
