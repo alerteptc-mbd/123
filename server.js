@@ -173,7 +173,7 @@ function validateTx(b, existing = {}) {
     if (!(qty > 0 && qty < 1e9)) throw new HttpError(400, 'Số lượng không hợp lệ');
     t.qty = Math.round(qty * 1000) / 1000;
   } else if (type === 'withdraw') {
-    const p = Number(b.principal ?? existing.principal);
+    const p = Number('principal' in b ? b.principal : existing.principal);
     t.principal = p > 0 ? Math.round(p) : amount;
   } else {
     delete t.qty;
@@ -231,14 +231,59 @@ function validateTx(b, existing = {}) {
 const MATCH_WINDOW = 3 * 86400e3;
 const near = (a, b) => Math.abs(new Date(a) - new Date(b)) <= MATCH_WINDOW;
 
+/** tổng tiền gốc đã rút khỏi 1 sổ (bỏ qua giao dịch exceptId) */
+const bookWithdrawn = (f, bookId, exceptId) => f.txs.reduce((s, x) =>
+  (x.type === 'withdraw' && x.bookId === bookId && x.id !== exceptId ? s + (x.principal || x.amount) : s), 0);
+
+/** một sổ có thể rút nhiều lần; hết gốc thì coi là đã tất toán */
 function checkBook(f, t) {
-  if (t.type !== 'withdraw' || !t.bookId) return;
+  const taken = t.id ? bookWithdrawn(f, t.id) : 0;
+  if (taken && t.type !== 'save') throw new HttpError(400, 'Sổ này đã có lần rút tiền, không đổi sang loại khác được');
+  if (taken && t.amount < taken) throw new HttpError(400, 'Tiền gốc không được nhỏ hơn số đã rút khỏi sổ');
+  if (t.type !== 'withdraw') return;
+  if (t.principal > t.amount) throw new HttpError(400, 'Tiền nhận về phải ≥ tiền gốc');
+  if (!t.bookId) return;
   const book = f.txs.find((x) => x.id === t.bookId && x.type === 'save');
   if (!book) throw new HttpError(400, 'Không tìm thấy sổ tiết kiệm');
-  if (f.txs.some((x) => x.type === 'withdraw' && x.bookId === t.bookId && x.id !== t.id))
-    throw new HttpError(400, 'Sổ này đã được tất toán');
-  if (!t.principal || t.principal === t.amount) t.principal = Math.min(book.amount, t.amount);
-  if (t.principal > t.amount) throw new HttpError(400, 'Tiền nhận về phải ≥ tiền gốc');
+  const left = book.amount - bookWithdrawn(f, t.bookId, t.id);
+  if (left <= 0) throw new HttpError(400, 'Sổ này đã rút hết tiền');
+  if (t.principal === t.amount) t.principal = Math.min(left, t.amount);
+  if (t.principal > left) throw new HttpError(400, `Sổ chỉ còn ${left.toLocaleString('vi-VN')} ₫ tiền gốc`);
+}
+
+/* -------- tên người trong nhà -------- */
+const sameName = (a, b) => String(a).normalize('NFC').toLowerCase() === String(b).normalize('NFC').toLowerCase();
+const allMembers = (f) => [...new Set([
+  ...f.devices.map((d) => d.member),
+  ...Object.keys((f.settings.opening && f.settings.opening.wallets) || {}),
+  ...(f.settings.extraMembers || []),
+  ...f.txs.flatMap((t) => [t.member, t.toMember]),
+  ...(f.rules || []).flatMap((r) => [r.member, r.toMember]),
+].filter(Boolean))];
+/** "bố" nhập trên máy mới = "Bố" đã có */
+const canonMember = (f, name) => allMembers(f).find((m) => sameName(m, name)) || name;
+
+/** đổi tên 1 người ở mọi nơi; nếu tên mới đã có thì 2 người được gộp làm một */
+function renameMember(f, from, to) {
+  let n = 0;
+  const fix = (o, k) => { if (o[k] === from) { o[k] = to; return 1; } return 0; };
+  for (const t of f.txs) { n += fix(t, 'member') | fix(t, 'toMember'); fix(t, 'updatedBy'); }
+  for (const d of f.devices) fix(d, 'member');
+  for (const u of f.unparsed || []) fix(u, 'member');
+  for (const x of f.rules || []) {
+    const hit = fix(x, 'member') | fix(x, 'toMember');
+    fix(x, 'createdBy');
+    // sau khi gộp, định kỳ tự chuyển cho chính mình không còn ý nghĩa
+    if (hit && x.type === 'transfer' && x.member === x.toMember && x.method === x.toMethod) x.active = false;
+  }
+  const w = f.settings.opening && f.settings.opening.wallets;
+  if (w && w[from]) {
+    const a = w[from], b = w[to] || {};
+    delete w[from];
+    w[to] = { cash: (+a.cash || 0) + (+b.cash || 0), bank: (+a.bank || 0) + (+b.bank || 0) };
+  }
+  if (f.settings.extraMembers) f.settings.extraMembers = [...new Set(f.settings.extraMembers.map((x) => (x === from ? to : x)))];
+  return n;
 }
 
 function absorbPendingForTransfer(f, tr) {
@@ -336,6 +381,7 @@ route('POST', '/api/join', async (req) => {
   if (!fid) throw new HttpError(404, 'Mã gia đình không đúng');
   const f = store.data.families[fid];
   const approved = !f.settings.requireApproval;
+  if (b.member) b.member = canonMember(f, str(b.member, 30));
   const { token, device } = newDevice(b, { approved, ua: req.headers['user-agent'] });
   f.devices.push(device);
   store.reindex();
@@ -393,7 +439,6 @@ route('PUT', '/api/txs/:id', async (req, p) => {
   const merged = t.type === 'transfer' ? absorbPendingForTransfer(f, t) : 0;
   bump(f);
   return { tx: t, rev: f.rev, merged };
-  return { tx: t, rev: f.rev };
 });
 
 route('DELETE', '/api/txs/:id', async (req, p) => {
@@ -401,7 +446,7 @@ route('DELETE', '/api/txs/:id', async (req, p) => {
   const i = f.txs.findIndex((x) => x.id === p.id);
   if (i < 0) throw new HttpError(404, 'Không tìm thấy giao dịch');
   if (f.txs[i].type === 'save' && f.txs.some((x) => x.type === 'withdraw' && x.bookId === p.id))
-    throw new HttpError(400, 'Sổ này đã tất toán — hãy xóa giao dịch tất toán trước');
+    throw new HttpError(400, 'Sổ này đã có lần rút tiền — hãy xóa các giao dịch rút trước');
   f.txs.splice(i, 1);
   bump(f);
   return { ok: true, rev: f.rev };
@@ -532,9 +577,29 @@ route('PATCH', '/api/devices/me', async (req) => {
   const { f, d } = auth(req);
   const b = await readJSON(req);
   if (b.name != null) d.name = str(b.name, 40) || d.name;
-  if (b.member != null) d.member = str(b.member, 30) || d.member;
+  if (b.member != null) d.member = canonMember(f, str(b.member, 30)) || d.member;
   bump(f);
   return { ok: true };
+});
+
+// Đổi tên / gộp người: áp dụng cho mọi giao dịch cũ, số dư, định kỳ và thiết bị
+route('POST', '/api/members/rename', async (req) => {
+  const { f, d } = auth(req);
+  const b = await readJSON(req);
+  const from = str(b.from, 30);
+  let to = str(b.to, 30);
+  if (from !== d.member) requireOwner(d);
+  const all = allMembers(f);
+  if (!all.includes(from)) throw new HttpError(404, 'Không tìm thấy người này');
+  if (!to) throw new HttpError(400, 'Nhập tên mới');
+  const other = all.find((m) => m !== from && sameName(m, to));
+  if (other) {
+    if (!b.merge) throw new HttpError(409, `Đã có người tên ${other}`, { exists: other });
+    to = other;
+  }
+  const count = from === to ? 0 : renameMember(f, from, to);
+  bump(f);
+  return { member: to, merged: !!other, count };
 });
 
 route('POST', '/api/devices/me/hook', async (req) => {
@@ -813,4 +878,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, store, start, runRules, dueDate };
+module.exports = { server, store, start, runRules, dueDate, checkBook, renameMember, validateTx };
