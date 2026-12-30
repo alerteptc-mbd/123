@@ -44,7 +44,7 @@ Cần 2 tài khoản miễn phí, không cần thẻ: **Neon** (cơ sở dữ li
 
 **Lưu ý gói miễn phí**
 - Render free "ngủ" sau 15 phút không ai dùng; app tự gọi chính nó mỗi 10 phút để luôn thức (750 giờ miễn phí/tháng đủ chạy 24/7 cho 1 dịch vụ). Nếu lần đầu mở mất ~30 giây là đang thức dậy.
-- Mỗi lần cập nhật code lên nhánh, Render tự deploy lại; dữ liệu nằm ở Neon nên không mất.
+- Mỗi lần cập nhật code lên nhánh, Render tự deploy lại; dữ liệu nằm ở Neon nên không mất. Nếu Render không tự chạy: cấp quyền kho này cho Render tại https://github.com/apps/render, hoặc bấm *Manual Deploy → Deploy latest commit*.
 - Neon free: 0,5 GB — đủ cho hàng trăm nghìn giao dịch.
 - Sao lưu định kỳ bằng nút *Sao lưu toàn bộ (JSON)* trong mục Gia đình.
 
